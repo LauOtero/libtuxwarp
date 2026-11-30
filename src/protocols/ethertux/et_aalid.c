@@ -4,7 +4,7 @@
  * El esquema tiene DOS niveles con responsabilidades separadas:
  *
  *   Nivel 1 (camino crítico, receptor): `et_aalid_candidate()` deriva
- *   un ID de 16 bits de la MAC con CRC-32C y plegado XOR. Es una función sin
+ *   un ID de 16 bits de la MAC con CRC-32/IEEE y plegado XOR. Es una función sin
  *   ramas ni bucles, de coste constante, que sirve como FILTRO de recepción.
  *   No garantiza unicidad: con 16 bits, la paradoja del cumpleaños hace que
  *   aparezca una colisión con probabilidad > 50 % hacia los ~300 nodos.
@@ -95,9 +95,9 @@ uint16_t et_aalid_candidate(const uint8_t mac[6]) {
     if (mac == NULL) {
         return ET_LOCAL_ID_NONE;
     }
-    /* CRC-32C por la HAL (instrucción si existe) y plegado XOR de las mitades:
-     * la truncación simple descartaría la mitad alta del hash. */
-    const uint32_t crc = crc32c_raw(0xFFFFFFFFu, mac, 6u);
+    /* CRC-32/IEEE por la HAL (instrucción/aceleración si existe) y plegado XOR
+     * de las mitades: la truncación simple descartaría la mitad alta del hash. */
+    const uint32_t crc = crc32_raw(0xFFFFFFFFu, mac, 6u);
     return (uint16_t)(crc ^ (crc >> 16));
 }
 

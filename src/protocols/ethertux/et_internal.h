@@ -4,7 +4,7 @@
  * NO es una cabecera pública: solo la usan los módulos de `src/protocols/ethertux/`.
  *
  * Organización de módulos (v0.1.0):
- *   et_frame.c    — serialización/parseo de la cabecera v0.1.0 (26 B) y la PDU (CRC-32C).
+ *   et_frame.c    — serialización/parseo de la cabecera v0.1.0 (26 B) y la PDU (CRC-32/IEEE).
  *   et_fec.c      — gestión de bloques FEC sobre la HAL de Reed-Solomon.
  *   et_qos.c      — token buckets jerárquicos, backpressure y LAPM.
  *   et_sched.c    — planificador time-triggered con ventanas dedicadas.
@@ -22,10 +22,22 @@
 
 #include "ethertux.h"
 #include "abi.h"
+#include "net_backend.h"
 
 #include <stdint.h>
 #include <stdbool.h>
 #include <net/if.h>
+
+#if TUX_PLATFORM_APPLE
+/* Darwin no define sendmmsg()/recvmmsg() ni `struct mmsghdr` (son de Linux).
+ * Se aporta una definición binaria-compatible con glibc para preservar el ABI
+ * interno del lote. Las rutas que la usan se degradan a -1 en macOS. */
+#include <sys/socket.h>
+struct mmsghdr {
+    struct msghdr msg_hdr;
+    unsigned int  msg_len;
+};
+#endif
 
 /* Número máximo de ranuras del superframe. */
 #define ET_MAX_SLOTS 64u
@@ -61,8 +73,75 @@
 #define ET_PAUSE_P1_AT 90u
 #define ET_PAUSE_P2_AT 95u
 
+#include "ethertux.h"
+
+/* Extender el enum público con modo XDP (valor 3). 
+ * Valores deben coincidir con ethertux.h: ET_TX_AUTO=0, ET_TX_SYSCALL=1, ET_TX_RING=2 */
+#define ET_TX_XDP 3
+
 /* ------------------------------------------------------------------ */
-/* Puerto de red                                                       */
+/* AF_XDP zero-copy structures (definiciones locales para compatibilidad) */
+/* ------------------------------------------------------------------ */
+#ifndef XDP_UMEM_PGOFF_FILL_RING
+#define XDP_UMEM_PGOFF_FILL_RING  (3ULL << 32)
+#endif
+#ifndef XDP_UMEM_PGOFF_COMPLETION_RING
+#define XDP_UMEM_PGOFF_COMPLETION_RING  (4ULL << 32)
+#endif
+#ifndef XDP_PGOFF_TX_RING
+#define XDP_PGOFF_TX_RING  (1ULL << 32)
+#endif
+#ifndef XDP_PGOFF_RX_RING
+#define XDP_PGOFF_RX_RING  (2ULL << 32)
+#endif
+
+/* Constante XDP_PROGRAM para kernels antiguos que no la definen. */
+#ifndef XDP_PROGRAM
+#define XDP_PROGRAM 10  /* SOL_XDP option for program FD */
+#endif
+
+/* Estructura xdp_ring simplificada para acceso a anillos mmap. */
+struct xdp_ring {
+    struct {
+        uint64_t producer;
+        uint64_t consumer;
+        uint64_t desc;
+    } tx, rx, fr, cr;
+    uint64_t mask;
+};
+
+typedef struct {
+    int xsk_fd;                    /* socket AF_XDP */
+    int prog_fd;                   /* XDP program fd (si se carga) */
+    uint32_t queue_id;             /* queue ID para multi-queue */
+
+    /* UMEM (buffers compartidos) */
+    void* umem_area;               /* mmap del área UMEM */
+    size_t umem_size;              /* tamaño total UMEM */
+    uint32_t frame_size;           /* tamaño de cada frame */
+    uint32_t frame_headroom;       /* headroom para cabeceras */
+
+    /* Anillos (mapeados via mmap) */
+    struct xdp_umem_reg* umem_reg;  /* registro UMEM */
+    struct xdp_ring* tx_ring;       /* anillo TX (producer) */
+    struct xdp_ring* rx_ring;       /* anillo RX (consumer) */
+    struct xdp_ring* fq_ring;       /* fill queue (producer) */
+    struct xdp_ring* cq_ring;       /* completion queue (consumer) */
+
+    uint32_t tx_producer;          /* índice productor TX */
+    uint32_t rx_consumer;          /* índice consumidor RX */
+    uint32_t fq_producer;          /* índice productor FQ */
+    uint32_t cq_consumer;          /* índice consumidor CQ */
+
+    bool xdp_active;
+} et_xdp_t;
+
+/* Constantes para XDP (compatibilidad con kernels antiguos). */
+#define ET_XDP_UMEM_FRAME_SIZE 2048u
+#define ET_XDP_UMEM_FRAME_HEADROOM 256u
+#define ET_XDP_RING_SIZE 2048u  /* potencia de 2 */
+
+/* ------------------------------------------------------------------ */
 /* Puerto de red */
 typedef struct {
     int      fd;
@@ -70,10 +149,27 @@ typedef struct {
     int      ifindex;
     char     ifname[IF_NAMESIZE];
     bool     txtime_enabled;      /* SO_TXTIME aceptado por la NIC       */
+
+    /* --- Capa unificada de acceso al kernel (net_backend.h) ---
+     * `backend` es el mecanismo ÓPTIMO seleccionado en la apertura. send/recv
+     * despachan por él sin syscalls adicionales ni asignación dinámica. */
+    tux_net_backend_t  backend;   /* backend activo (NONE si no hay)     */
+    tux_net_backends_t avail;     /* resultado de la sonda de apertura   */
+#if TUX_PLATFORM_LINUX
+    tux_dpdk_dev_t     dpdk;      /* handle DPDK/UIO (opcional)          */
+#endif
+#if TUX_PLATFORM_APPLE
+    tux_bpf_dev_t      bpf;       /* handle BPF (/dev/bpf*)              */
+#endif
+
     uint64_t frames_tx;
     uint64_t frames_rx;
     uint64_t bytes_tx;
     uint64_t bytes_rx;
+
+    /* Modo de transmisión actual */
+    et_tx_mode_t tx_mode;
+    et_tx_mode_t tx_mode_requested;
 
     /* Anillo de transmisión PACKET_TX_RING (0 si no está activo). */
     uint8_t* tx_ring;             /* mmap del anillo                     */
@@ -85,7 +181,10 @@ typedef struct {
     bool     tx_ring_active;
     bool     tx_reserved;         /* ranura reservada pendiente de commit */
 
-    /* LAA MAC caché para filtrado de destino rápido (evita CRC-32C por frame). */
+    /* AF_XDP zero-copy */
+    et_xdp_t xdp;
+
+    /* LAA MAC caché para filtrado de destino rápido (evita CRC-32/IEEE por frame). */
     bool     mac_laa_valid;       /* true cuando mac_laa está sincronizada */
     uint8_t  mac_laa[6];          /* MAC LAA de este nodo (02:00:00:00:ID[15:8]:ID[7:0]) */
 } et_port_t;
@@ -172,7 +271,7 @@ struct et_master {
     et_master_stats_t stats;
 };
 
-/* ------------------------------------------------------------------
+/* ------------------------------------------------------------------ */
 /* Esclavo                                                             */
 /* ------------------------------------------------------------------ */
 struct et_slave {
@@ -184,7 +283,7 @@ struct et_slave {
     et_state_t   esm_state;
 };
 
-/* ------------------------------------------------------------------
+/* ------------------------------------------------------------------ */
 /* et_socket.c                                                         */
 /* ------------------------------------------------------------------ */
 status_t et_socket_open(et_port_t* port, const char* ifname);
@@ -214,6 +313,17 @@ int      et_socket_tx_ring_space(const et_port_t* port);
 uint8_t* et_socket_tx_reserve(et_port_t* port);
 void     et_socket_tx_commit(et_port_t* port, uint32_t len);
 void     et_socket_tx_cancel(et_port_t* port);
+
+/* AF_XDP zero-copy API */
+bool     et_socket_xdp_enable(et_port_t* port, uint32_t queue_id);
+void     et_socket_xdp_disable(et_port_t* port);
+bool     et_socket_xdp_active(const et_port_t* port);
+int      et_socket_xdp_send(et_port_t* port, const uint8_t* frame, uint32_t len);
+int      et_socket_xdp_send_batch(et_port_t* port, const uint8_t** frames, const uint32_t* lens, uint32_t count);
+int      et_socket_xdp_recv(et_port_t* port, uint8_t* frame, uint32_t bufsize,
+                           uint32_t timeout_us, uint64_t* out_rx_timestamp);
+int      et_socket_xdp_fill_buffers(et_port_t* port);
+void     et_socket_xdp_set_mode(et_port_t* port, et_tx_mode_t mode);
 
 /* ------------------------------------------------------------------ */
 /* et_master.c                                                         */

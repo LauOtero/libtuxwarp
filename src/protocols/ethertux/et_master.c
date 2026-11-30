@@ -5,7 +5,7 @@
  *
  *   generación -> clasificación P0–P5 -> control de admisión (QoS)
  *     -> ventana time-triggered (planificador) -> construcción de trama
- *     -> CRC-32C (HAL) -> anillo de socket -> pacing SO_TXTIME -> NIC
+ *     -> CRC-32/IEEE 802.3 (HAL) -> anillo de socket -> pacing SO_TXTIME -> NIC
  *
  * Todo el estado del camino caliente está pre-asignado en el maestro: los
  * búferes de TX/RX son miembros de la estructura y el envío no reserva memoria.
@@ -13,6 +13,7 @@
  * calculan por bloques, no por trama) y la decodificación FEC de recuperación.
  */
 #include "et_internal.h"
+#include "simd.h"   /* simd_memcpy: copia con dispatch runtime */
 
 #include <stdlib.h>
 #include <string.h>
@@ -990,7 +991,7 @@ int et_master_recv(et_master_t* master,
         }
 
         if (payload != NULL && pl_len > 0u) {
-            memcpy(payload, pl, pl_len);
+            simd_memcpy(payload, pl, (size_t)pl_len);
         }
         if (hdr != NULL) {
             *hdr = h;

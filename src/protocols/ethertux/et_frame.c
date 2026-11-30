@@ -13,19 +13,25 @@
  *   +17 ET-WKC        2 B   (nodos que procesaron la trama)
  *   +19 BlockID       2 B   ((bloque << 8) | índice dentro del bloque)
  *   +21 FlowCount     1 B   (1 = sin agregación)
- *   +22 CRC32         4 B   (CRC-32C de cabecera + carga útil)
+ *   +22 CRC32         4 B   (CRC-32/IEEE 802.3 de cabecera + carga útil)
  *
  * Nota de trazabilidad: la especificación §4.2 rotula la cabecera como "28 B",
  * pero la suma de los tamaños de sus campos es 26 B. Se implementa la suma de
  * los campos (la tabla es la fuente de verdad), igual que se hizo con el
  * erratum 20/22 de la versión anterior.
  *
- * El CRC se calcula con el propio campo a cero. Es CRC-32C (Castagnoli) porque
- * es el único polinomio con aceleración por instrucción tanto en ARMv8.1+
- * (crc32c*) como en x86-64 (SSE4.2), garantizando el mismo valor en todos los
- * nodos con el máximo rendimiento.
+ * El CRC se calcula con el propio campo a cero. Es CRC-32/IEEE 802.3
+ * ("Ethernet/zlib": polinomio reflejado 0xEDB88320, init/xorout 0xFFFFFFFF)
+ * porque es el que aceleran por hardware la inmensa mayoría de MCUs (STM32,
+ * ESP32, nRF, RP2040, dsPIC…): cada nodo lo calcula en su periférico CRC
+ * dedicado a coste ~0, con el MISMO valor que la SBC. En x86-64 no existe
+ * instrucción escalar para IEEE (SSE4.2 `crc32` es Castagnoli), por lo que la
+ * HAL usa plegado carry-less (PCLMULQDQ / VPCLMULQDQ); en AArch64 usa la
+ * instrucción CRC IEEE (crc32b/h/w/x). El CRC-32C queda como soporte heredado
+ * de la API, pero NO es el CRC de la PDU.
  */
 #include "et_internal.h"
+#include "simd.h"   /* simd_memcpy: copia con dispatch runtime (portable + acelerada) */
 
 #include <string.h>
 
@@ -103,10 +109,10 @@ uint32_t et_crc(const et_header_t* h,
     uint8_t hdr[ET_HEADER_SIZE];
     (void)et_header_build(hdr, &copy);
 
-    /* CRC-32C encadenado: cabecera (crc a cero) + carga útil. */
-    uint32_t c = crc32c_raw(0xFFFFFFFFu, hdr, sizeof(hdr));
+    /* CRC-32/IEEE encadenado: cabecera (crc a cero) + carga útil. */
+    uint32_t c = crc32_raw(0xFFFFFFFFu, hdr, sizeof(hdr));
     if (payload != NULL && len > 0u) {
-        c = crc32c_raw(c, payload, len);
+        c = crc32_raw(c, payload, len);
     }
     return ~c;
 }
@@ -136,7 +142,9 @@ uint32_t et_pdu_build(uint8_t* out, uint32_t out_size,
     }
     (void)et_header_build(out, &tmp);
     if (payload != NULL && len > 0u) {
-        memcpy(out + ET_HEADER_SIZE, payload, len);
+        /* Copia del datapath con dispatch runtime: bit-exacta respecto a memcpy,
+         * elige la mejor ruta (AVX-512/AVX2/SSE2/NEON/portable) ya verificada. */
+        simd_memcpy(out + ET_HEADER_SIZE, payload, (size_t)len);
     }
 
     uint32_t crc = et_crc(&tmp, out + ET_HEADER_SIZE, len);
@@ -166,9 +174,9 @@ uint32_t et_pdu_build_header(uint8_t out[ET_HEADER_SIZE],
     (void)et_header_build(out, &tmp);
 
     /* CRC sobre cabecera (crc a cero) + carga útil, sin copiar la carga. */
-    uint32_t c = crc32c_raw(0xFFFFFFFFu, out, ET_HEADER_SIZE);
+    uint32_t c = crc32_raw(0xFFFFFFFFu, out, ET_HEADER_SIZE);
     if (payload != NULL && len > 0u) {
-        c = crc32c_raw(c, payload, len);
+        c = crc32_raw(c, payload, len);
     }
     put_le32(out + ET_OFF_CRC, ~c);
     return ET_HEADER_SIZE;
@@ -246,10 +254,10 @@ uint32_t et_pdu_parse(const uint8_t* in, uint32_t in_len,
 
     /* El CRC cubre la cabecera con el campo crc a cero + la carga útil. */
     static const uint8_t zero4[4] = { 0u, 0u, 0u, 0u };
-    uint32_t c = crc32c_raw(0xFFFFFFFFu, in, ET_OFF_CRC);
-    c = crc32c_raw(c, zero4, sizeof(zero4));
+    uint32_t c = crc32_raw(0xFFFFFFFFu, in, ET_OFF_CRC);
+    c = crc32_raw(c, zero4, sizeof(zero4));
     if (body > 0u) {
-        c = crc32c_raw(c, in + ET_HEADER_SIZE, body);
+        c = crc32_raw(c, in + ET_HEADER_SIZE, body);
     }
     if (~c != tmp.crc32) {
         return 0u;   /* trama corrupta */

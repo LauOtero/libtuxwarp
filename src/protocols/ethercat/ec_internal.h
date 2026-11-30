@@ -19,6 +19,7 @@
 
 #include "ethercat.h"
 #include "abi.h"
+#include "net_backend.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -173,6 +174,20 @@ typedef struct {
     char     ifname[IF_NAMESIZE];
     char     red_ifname[IF_NAMESIZE];
     bool     redundant;
+
+    /* --- Capa unificada de acceso al kernel (net_backend.h) ---
+     * `backend` es el mecanismo ÓPTIMO seleccionado en la apertura. send/recv
+     * despachan por él sin syscalls adicionales ni asignación dinámica. */
+    tux_net_backend_t  backend;      /* backend activo (NONE si no hay)     */
+    tux_net_backends_t avail;        /* resultado de la sonda de apertura   */
+#if TUX_PLATFORM_LINUX
+    tux_dpdk_dev_t     dpdk;         /* handle DPDK primario                */
+    tux_dpdk_dev_t     dpdk_red;     /* handle DPDK redundante              */
+#endif
+#if TUX_PLATFORM_APPLE
+    tux_bpf_dev_t      bpf;          /* handle BPF primario                 */
+    tux_bpf_dev_t      bpf_red;      /* handle BPF redundante               */
+#endif
 
     /* Estadísticas de enlace. */
     uint64_t frames_tx;

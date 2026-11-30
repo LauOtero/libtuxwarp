@@ -282,12 +282,12 @@ run_tests() {
         # Sin ctest: se ejecutan todas las suites presentes.
         local ok=1 found=0 bin
         : > "$logf"
-        for bin in test test_lockfree test_rt \
-                   test_resilience test_integration \
-                   test_network test_hwaccel test_ethertux; do
-            [ -x "$BUILD_DIR/$bin" ] || continue
+        for bin in test_core test_lockfree test_rt test_resilience \
+                   test_integration test_network test_hwaccel test_ethertux \
+                   test_ethertux_v010 test_aalid test_multi_nic; do
+            [ -x "$BUILD_DIR/tests/$bin" ] || continue
             found=$((found + 1))
-            if "$BUILD_DIR/$bin" >>"$logf" 2>&1; then
+            if "$BUILD_DIR/tests/$bin" >>"$logf" 2>&1; then
                 log "  PASS $bin"
             else
                 log "  FAIL $bin"
@@ -303,7 +303,7 @@ run_tests() {
 # --- Benchmarks --------------------------------------------------------------
 run_benchmarks() {
     [ "$RUN_BENCH" -eq 1 ] || return 0
-    local bench="$BUILD_DIR/bench"
+    local bench="$BUILD_DIR/bench/bench"
     if [ ! -x "$bench" ]; then
         log "--- Benchmarks: omitidos (bench no compilado) ---"
         log ""

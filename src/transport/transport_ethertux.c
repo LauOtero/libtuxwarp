@@ -1,7 +1,7 @@
 /**
  * transport_ethertux.c — EtherTux Transport Adapter (AF_PACKET/SOCK_RAW)
  *
- * Implements tuxrt_transport_vtable_t for deterministic commercial Ethernet
+ * Implements tuxwarp_transport_vtable_t for deterministic commercial Ethernet
  * communication (EtherType 0x88B5) using Linux raw packet sockets.
  *
  * This transport provides ultra-low latency, zero-copy transmission with:
@@ -13,7 +13,7 @@
  * - Local ID admission (Level 2 deterministic MAC derivation)
  *
  * Bridges libtuxwarp's internal EtherTux master (et_master_t) with
- * the TuxRT transport abstraction layer (tuxrt_transport_adapter_t).
+ * the TuxRT transport abstraction layer (tuxwarp_transport_adapter_t).
  */
 
 /* No comment - General transport */
@@ -22,7 +22,6 @@
 #include <arpa/inet.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
-#include <linux/if_packet.h>
 #include <net/ethernet.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -39,7 +38,7 @@
 #include "transport.h"
 
 /* EtherTux EtherType */
-#define TUXRT_ET_ETHERTYPE 0x88B5
+#define TUXWARP_ET_ETHERTYPE 0x88B5
 
 /* Maximum frames in batch (optimization for sendmmsg) */
 #define ET_BATCH_MAX 16u
@@ -49,7 +48,7 @@ typedef struct {
     et_master_t* master;
     et_slave_t*  slave;           /* Used when operation_mode is SLAVE */
     char ifname[IF_NAMESIZE];
-    tuxrt_nic_mode_t mode;
+    tuxwarp_nic_mode_t mode;
     pthread_mutex_t mutex;
     bool configured;
 } ethertux_transport_impl_t;
@@ -57,7 +56,7 @@ typedef struct {
 /* Initialize QoS and optional features from transport config.
  * Returns true on success, false on unsupported config. */
 static bool ethertux_init_features(ethertux_transport_impl_t* impl,
-                                  const tuxrt_transport_adapter_config_t* cfg) {
+                                  const tuxwarp_transport_adapter_config_t* cfg) {
     if (!impl || !cfg) {
         return false;
     }
@@ -66,12 +65,12 @@ static bool ethertux_init_features(ethertux_transport_impl_t* impl,
     if (cfg->bitrate > 0) {
         et_qos_config_t qos_cfg;
         et_qos_default_config(&qos_cfg);
-        qos_cfg.bucket[TUXRT_ET_P0].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P0 */
-        qos_cfg.bucket[TUXRT_ET_P1].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P1 */
-        qos_cfg.bucket[TUXRT_ET_P2].rate_bytes_per_sec = cfg->bitrate / 2;       /* 50% for P2 */
-        qos_cfg.bucket[TUXRT_ET_P3].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P3 */
-        qos_cfg.bucket[TUXRT_ET_P4].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P4 */
-        qos_cfg.bucket[TUXRT_ET_P5].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P5 */
+        qos_cfg.bucket[TUXWARP_ET_P0].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P0 */
+        qos_cfg.bucket[TUXWARP_ET_P1].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P1 */
+        qos_cfg.bucket[TUXWARP_ET_P2].rate_bytes_per_sec = cfg->bitrate / 2;       /* 50% for P2 */
+        qos_cfg.bucket[TUXWARP_ET_P3].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P3 */
+        qos_cfg.bucket[TUXWARP_ET_P4].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P4 */
+        qos_cfg.bucket[TUXWARP_ET_P5].rate_bytes_per_sec = cfg->bitrate / 10;      /* 10% for P5 */
 
         /* Enable LAPM (dynamic priority migration under load) */
         qos_cfg.lapm_enabled = true;
@@ -90,14 +89,14 @@ static bool ethertux_init_features(ethertux_transport_impl_t* impl,
     return true;
 }
 
-static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
+static tuxwarp_err_t ethertux_open(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = calloc(1, sizeof(ethertux_transport_impl_t));
     if (!impl) {
-        return TUXRT_ERR_NOMEM;
+        return TUXWARP_ERR_NOMEM;
     }
 
     pthread_mutex_init(&impl->mutex, NULL);
@@ -111,15 +110,15 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
     }
 
     /* Determine mode from config (default is MASTER) */
-    tuxrt_nic_mode_t mode = adapter->config.operation_mode;
-    if (mode == TUXRT_NIC_MODE_SLAVE) {
-        impl->mode = TUXRT_NIC_MODE_SLAVE;
+    tuxwarp_nic_mode_t mode = adapter->config.operation_mode;
+    if (mode == TUXWARP_NIC_MODE_SLAVE) {
+        impl->mode = TUXWARP_NIC_MODE_SLAVE;
     } else {
-        impl->mode = TUXRT_NIC_MODE_MASTER;
+        impl->mode = TUXWARP_NIC_MODE_MASTER;
     }
 
     /* Create EtherTux master or slave based on mode */
-    if (impl->mode == TUXRT_NIC_MODE_SLAVE) {
+    if (impl->mode == TUXWARP_NIC_MODE_SLAVE) {
         /* Create slave context */
         impl->slave = et_slave_create(impl->ifname,
                                       adapter->config.bitrate > 0 ? adapter->config.bitrate : 1000000000u,
@@ -127,7 +126,7 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
         if (!impl->slave) {
             pthread_mutex_destroy(&impl->mutex);
             free(impl);
-            return TUXRT_ERR_NOMEM;
+            return TUXWARP_ERR_NOMEM;
         }
 
         /* Open slave interface */
@@ -136,7 +135,7 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
             et_slave_destroy(impl->slave);
             pthread_mutex_destroy(&impl->mutex);
             free(impl);
-            return TUXRT_ERR_IO;
+            return TUXWARP_ERR_IO;
         }
     } else {
         /* Create EtherTux master */
@@ -144,7 +143,7 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
         if (!impl->master) {
             pthread_mutex_destroy(&impl->mutex);
             free(impl);
-            return TUXRT_ERR_NOMEM;
+            return TUXWARP_ERR_NOMEM;
         }
 
         /* Open interface with auto-detected link speed */
@@ -153,12 +152,12 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
             et_master_destroy(impl->master);
             pthread_mutex_destroy(&impl->mutex);
             free(impl);
-            return TUXRT_ERR_IO;
+            return TUXWARP_ERR_IO;
         }
 
         /* Enable TX ring for zero-syscall transmission (if supported) */
         et_tx_mode_t tx_mode = ET_TX_AUTO;
-        if (getenv("TUXRT_ET_TX_RING") != NULL) {
+        if (getenv("TUXWARP_ET_TX_RING") != NULL) {
             tx_mode = ET_TX_RING;
         }
         (void)et_master_set_tx_mode(impl->master, tx_mode);
@@ -187,14 +186,14 @@ static tuxrt_err_t ethertux_open(tuxrt_transport_adapter_t* adapter) {
 
     pthread_mutex_unlock(&adapter->mutex);
 
-    tuxrt_sirc_update_health_success(adapter);
+    tuxwarp_sirc_update_health_success(adapter);
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-static tuxrt_err_t ethertux_close(tuxrt_transport_adapter_t* adapter) {
+static tuxwarp_err_t ethertux_close(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter || !adapter->impl) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = (ethertux_transport_impl_t*)adapter->impl;
@@ -202,7 +201,7 @@ static tuxrt_err_t ethertux_close(tuxrt_transport_adapter_t* adapter) {
     pthread_mutex_lock(&impl->mutex);
 
     if (impl->configured) {
-        if (impl->mode == TUXRT_NIC_MODE_SLAVE) {
+        if (impl->mode == TUXWARP_NIC_MODE_SLAVE) {
             if (impl->slave) {
                 et_slave_close(impl->slave);
                 et_slave_destroy(impl->slave);
@@ -224,14 +223,14 @@ static tuxrt_err_t ethertux_close(tuxrt_transport_adapter_t* adapter) {
     adapter->impl = NULL;
     adapter->active = false;
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-static tuxrt_err_t ethertux_send(tuxrt_transport_adapter_t* adapter,
+static tuxwarp_err_t ethertux_send(tuxwarp_transport_adapter_t* adapter,
                                   const uint8_t* data, size_t len,
-                                  tuxrt_timestamp_ns_t deadline) {
+                                  tuxwarp_timestamp_ns_t deadline) {
     if (!adapter || !adapter->impl || !data || len == 0) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = (ethertux_transport_impl_t*)adapter->impl;
@@ -240,26 +239,26 @@ static tuxrt_err_t ethertux_send(tuxrt_transport_adapter_t* adapter,
     uint16_t payload_len = (len > ET_MAX_PAYLOAD) ? ET_MAX_PAYLOAD : (uint16_t)len;
 
     /* Send based on mode */
-    if (impl->mode == TUXRT_NIC_MODE_SLAVE) {
+    if (impl->mode == TUXWARP_NIC_MODE_SLAVE) {
         /* Slave mode: broadcast send */
         if (deadline > 0) {
             status_t st = et_slave_send_at(impl->slave,
                 ET_P0, ET_TYPE_DATA, 1u, data, payload_len, deadline);
             if (st == SUCCESS) {
-                tuxrt_sirc_update_health_success(adapter);
+                tuxwarp_sirc_update_health_success(adapter);
             } else {
-                tuxrt_sirc_update_health_failure(adapter);
+                tuxwarp_sirc_update_health_failure(adapter);
             }
-            return (st == SUCCESS) ? TUXRT_OK : TUXRT_ERR_IO;
+            return (st == SUCCESS) ? TUXWARP_OK : TUXWARP_ERR_IO;
         } else {
             status_t st = et_slave_send(impl->slave,
                 ET_P0, ET_TYPE_DATA, 1u, data, payload_len);
             if (st == SUCCESS) {
-                tuxrt_sirc_update_health_success(adapter);
+                tuxwarp_sirc_update_health_success(adapter);
             } else {
-                tuxrt_sirc_update_health_failure(adapter);
+                tuxwarp_sirc_update_health_failure(adapter);
             }
-            return (st == SUCCESS) ? TUXRT_OK : TUXRT_ERR_IO;
+            return (st == SUCCESS) ? TUXWARP_OK : TUXWARP_ERR_IO;
         }
     } else {
         /* Master mode */
@@ -268,29 +267,29 @@ static tuxrt_err_t ethertux_send(tuxrt_transport_adapter_t* adapter,
             status_t st = et_master_send_at(impl->master,
                 ET_P0, ET_TYPE_DATA, 1u, data, payload_len, deadline);
             if (st == SUCCESS) {
-                tuxrt_sirc_update_health_success(adapter);
+                tuxwarp_sirc_update_health_success(adapter);
             } else {
-                tuxrt_sirc_update_health_failure(adapter);
+                tuxwarp_sirc_update_health_failure(adapter);
             }
-            return (st == SUCCESS) ? TUXRT_OK : TUXRT_ERR_IO;
+            return (st == SUCCESS) ? TUXWARP_OK : TUXWARP_ERR_IO;
         } else {
             status_t st = et_master_send(impl->master,
                 ET_P0, ET_TYPE_DATA, 1u, data, payload_len);
             if (st == SUCCESS) {
-                tuxrt_sirc_update_health_success(adapter);
+                tuxwarp_sirc_update_health_success(adapter);
             } else {
-                tuxrt_sirc_update_health_failure(adapter);
+                tuxwarp_sirc_update_health_failure(adapter);
             }
-            return (st == SUCCESS) ? TUXRT_OK : TUXRT_ERR_IO;
+            return (st == SUCCESS) ? TUXWARP_OK : TUXWARP_ERR_IO;
         }
     }
 }
 
-static tuxrt_err_t ethertux_recv(tuxrt_transport_adapter_t* adapter,
+static tuxwarp_err_t ethertux_recv(tuxwarp_transport_adapter_t* adapter,
                                   uint8_t* buf, size_t* len,
-                                  tuxrt_timestamp_ns_t deadline) {
+                                  tuxwarp_timestamp_ns_t deadline) {
     if (!adapter || !adapter->impl || !buf || !len || *len == 0) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = (ethertux_transport_impl_t*)adapter->impl;
@@ -298,7 +297,7 @@ static tuxrt_err_t ethertux_recv(tuxrt_transport_adapter_t* adapter,
     /* Convert deadline to microseconds for recv */
     uint32_t timeout_us = 0;
     if (deadline > 0) {
-        int64_t now = tuxrt_now_ns();
+        int64_t now = tuxwarp_now_ns();
         if (deadline > now) {
             int64_t delta_us = (deadline - now) / 1000;
             timeout_us = (delta_us > 0xFFFFFFFF) ? 0xFFFFFFFF : (uint32_t)delta_us;
@@ -308,20 +307,20 @@ static tuxrt_err_t ethertux_recv(tuxrt_transport_adapter_t* adapter,
     }
 
     /* Receive based on mode */
-    if (impl->mode == TUXRT_NIC_MODE_SLAVE) {
+    if (impl->mode == TUXWARP_NIC_MODE_SLAVE) {
         /* Slave mode: receive frames addressed to us */
         et_header_t hdr;
         int ret = et_slave_recv(impl->slave, &hdr, buf, (uint32_t)*len, timeout_us);
 
         if (ret < 0) {
             *len = 0;
-            tuxrt_sirc_update_health_failure(adapter);
-            return TUXRT_ERR_IO;
+            tuxwarp_sirc_update_health_failure(adapter);
+            return TUXWARP_ERR_IO;
         }
 
         *len = (size_t)ret;
-        tuxrt_sirc_update_health_success(adapter);
-        return TUXRT_OK;
+        tuxwarp_sirc_update_health_success(adapter);
+        return TUXWARP_OK;
     } else {
         /* Master mode: receive frames */
         et_header_t hdr;
@@ -329,35 +328,35 @@ static tuxrt_err_t ethertux_recv(tuxrt_transport_adapter_t* adapter,
 
         if (ret < 0) {
             *len = 0;
-            tuxrt_sirc_update_health_failure(adapter);
-            return TUXRT_ERR_IO;
+            tuxwarp_sirc_update_health_failure(adapter);
+            return TUXWARP_ERR_IO;
         }
 
         *len = (size_t)ret;
-        tuxrt_sirc_update_health_success(adapter);
-        return TUXRT_OK;
+        tuxwarp_sirc_update_health_success(adapter);
+        return TUXWARP_OK;
     }
 }
 
-static tuxrt_err_t ethertux_flush(tuxrt_transport_adapter_t* adapter) {
+static tuxwarp_err_t ethertux_flush(tuxwarp_transport_adapter_t* adapter) {
     (void)adapter;
     /* EtherTux master handles buffering internally; flush is a no-op */
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-static tuxrt_err_t ethertux_get_stats(tuxrt_transport_adapter_t* adapter,
+static tuxwarp_err_t ethertux_get_stats(tuxwarp_transport_adapter_t* adapter,
                                        void* stats_out) {
     if (!adapter || !stats_out) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     pthread_mutex_lock(&adapter->mutex);
-    *(tuxrt_health_stats_t*)stats_out = adapter->health;
+    *(tuxwarp_health_stats_t*)stats_out = adapter->health;
     pthread_mutex_unlock(&adapter->mutex);
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-static void ethertux_destroy(tuxrt_transport_adapter_t* adapter) {
+static void ethertux_destroy(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter) {
         return;
     }
@@ -365,9 +364,9 @@ static void ethertux_destroy(tuxrt_transport_adapter_t* adapter) {
 }
 
 /* Multi-NIC: Activate adapter for multi-NIC operation */
-static tuxrt_err_t ethertux_activate(tuxrt_transport_adapter_t* adapter) {
+static tuxwarp_err_t ethertux_activate(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter || !adapter->impl) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = (ethertux_transport_impl_t*)adapter->impl;
@@ -376,7 +375,7 @@ static tuxrt_err_t ethertux_activate(tuxrt_transport_adapter_t* adapter) {
 
     if (impl->configured && impl->master) {
         pthread_mutex_unlock(&impl->mutex);
-        return TUXRT_ERR_BUSY;  /* Already active */
+        return TUXWARP_ERR_BUSY;  /* Already active */
     }
 
     /* Create master if needed */
@@ -384,7 +383,7 @@ static tuxrt_err_t ethertux_activate(tuxrt_transport_adapter_t* adapter) {
         impl->master = et_master_create();
         if (!impl->master) {
             pthread_mutex_unlock(&impl->mutex);
-            return TUXRT_ERR_NOMEM;
+            return TUXWARP_ERR_NOMEM;
         }
     }
 
@@ -396,7 +395,7 @@ static tuxrt_err_t ethertux_activate(tuxrt_transport_adapter_t* adapter) {
             impl->master = NULL;
         }
         pthread_mutex_unlock(&impl->mutex);
-        return TUXRT_ERR_IO;
+        return TUXWARP_ERR_IO;
     }
 
     /* Re-apply configuration */
@@ -406,15 +405,15 @@ static tuxrt_err_t ethertux_activate(tuxrt_transport_adapter_t* adapter) {
     adapter->active = true;
 
     pthread_mutex_unlock(&impl->mutex);
-    tuxrt_sirc_update_health_success(adapter);
+    tuxwarp_sirc_update_health_success(adapter);
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
 /* Multi-NIC: Deactivate adapter */
-static tuxrt_err_t ethertux_deactivate(tuxrt_transport_adapter_t* adapter) {
+static tuxwarp_err_t ethertux_deactivate(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter || !adapter->impl) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     ethertux_transport_impl_t* impl = (ethertux_transport_impl_t*)adapter->impl;
@@ -436,11 +435,11 @@ static tuxrt_err_t ethertux_deactivate(tuxrt_transport_adapter_t* adapter) {
 
     pthread_mutex_unlock(&impl->mutex);
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
 /* Export the vtable for EtherTux transport (EtherType 0x88B5) */
-API const tuxrt_transport_vtable_t tuxrt_transport_ethertux_vtable = {
+API const tuxwarp_transport_vtable_t tuxwarp_transport_ethertux_vtable = {
     .abi_version = 1,
     .open = ethertux_open,
     .close = ethertux_close,

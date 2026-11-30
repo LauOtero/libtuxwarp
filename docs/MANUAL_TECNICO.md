@@ -645,8 +645,7 @@ int ec_dc_sync(ec_slave_t* slave, uint32_t timeout_us) {
 int ec_configure_pdo_mapping(ec_slave_t* slave,
                               uint16_t pdo_index,
                               ec_pdo_entry_t* entries,
-                              int entry_count) {
-
+                              int entry_count) {EtherTux
     // 1. Buscar PDO por índice
     ec_pdo_t* pdo = ec_find_pdo(slave, pdo_index);
     if (!pdo) {
@@ -671,14 +670,7 @@ int ec_configure_pdo_mapping(ec_slave_t* slave,
 
     // 3. Configurar entradas
     for (int i = 0; i < entry_count; i++) {
-        int ret = ec_pdo_add_entry(pdo,
-                                    entries[i].index,
-                                    entries[i].subindex,
-                                    entries[i].bit_length);
-        if (ret != 0) {
-            log_error("Failed to add PDO entry 0x%04X/%d",
-                     entries[i].index, entries[i].subindex);
-            return ret;
+        int ret = ec_pdo_add_entry(pdo,EtherTux
         }
     }
 
@@ -734,18 +726,7 @@ status_t event_publish(handle_t handle,
 
 /**
  * Suscribirse a un evento
- *
- * @param handle Handle de libtuxwarp
- * @param event Evento de salida
- * @param timeout_us Timeout en microsegundos
- * @return SUCCESS, TIMEOUT, o código de error
- */
-status_t event_subscribe(handle_t handle,
-                                              event_t* event,
-                                              uint32_t timeout_us);
-
-/**
- * Ejecutar un benchmark bajo demanda
+ *EtherTux
  *
  * @param handle Handle de libtuxwarp
  * @param mode Modo (LATENCY, THROUGHPUT, JITTER, STRESS, WCET)
@@ -759,11 +740,17 @@ status_t benchmark_run(handle_t handle,
                                            metrics_t* metrics);
 
 /** Imprime un reporte formateado de las métricas. */
-status_t metrics_report(const metrics_t* metrics);
+ * @param handle Handle de libtuxwarp
+ * @param event Evento de salida
+ * @param timeout_us Timeout en microsegundos
+ * @return SUCCESS, TIMEOUT, o código de error
+ */
+status_t event_subscribe(handle_t handle,
+                                              event_t* event,
+                                              uint32_t timeout_us);
 
-/** Contador de ciclos y timestamp monotónico. */
-uint64_t get_cycles(void);
-uint64_t get_timestamp_ns(void);
+/**
+ * Ejecutar un benchmark bajo demanda
 ```
 
 ### 5.2 Ejemplo de Uso de la API
@@ -1585,7 +1572,7 @@ libtuxwarp depende de las siguientes librerías del sistema para su funcionamien
 | `glibc` | 2.31 | Funciones base de C, `mmap`, `mbind`, `sched_*` | Crítico |
 | `libpthread` | 2.31 | Threading POSIX | Crítico |
 | `libm` | 2.31 | `sqrt`/estadística del benchmark | Bajo |
-| `libdl` | 2.31 | `dlopen` del puente con proveedores externos | Bajo |
+| `libdl` | 2.31 | carga dinámica opcional | Bajo |
 
 No se enlaza `libnuma` ni `libhugetlbfs`: NUMA y hugepages se implementan con
 `syscall(SYS_mbind)`, `mmap(MAP_HUGETLB)` y `madvise(MADV_HUGEPAGE)`, de modo que
@@ -1839,8 +1826,8 @@ et_sched_destroy(s);
 /* 13.12 Modo Maestro/Esclavo */
 typedef struct {
     const char *iface;
-    tuxrt_nic_mode_t mode;  /* TUXRT_NIC_MODE_MASTER o TUXRT_NIC_MODE_SLAVE */
-} tuxrt_nic_config_t;
+    tuxwarp_nic_mode_t mode;  /* TUXWARP_NIC_MODE_MASTER o TUXWARP_NIC_MODE_SLAVE */
+} tuxwarp_nic_config_t;
 
 /* Crear contexto de maestro */
 et_master_t* master = et_master_create();
@@ -1940,31 +1927,31 @@ flowchart TB
 
 #### 13.14.2 Algoritmos de balanceo de carga
 
-Los algoritmos están definidos en `tuxrt_load_balance_algo_t`:
+Los algoritmos están definidos en `tuxwarp_load_balance_algo_t`:
 
 | Algoritmo | Valor | Descripción |
 |---|---|---|
-| `TUXRT_LOAD_BALANCE_ROUND_ROBIN` | 0 | Rotación cíclica equitativa entre NICs |
-| `TUXRT_LOAD_BALANCE_WEIGHTED` | 1 | Basado en salud y error rate del adaptador |
-| `TUXRT_LOAD_BALANCE_RATE_BASED` | 2 | Basado en bandwidth disponible por NIC |
-| `TUXRT_LOAD_BALANCE_ADAPTIVE` | 3 | Combina round-robin con health check dinámico |
-| `TUXRT_LOAD_BALANCE_LEAST_LATENCY` | 4 | Selecciona menor latency observada |
-| `TUXRT_LOAD_BALANCE_QPOLICY` | 5 | Quality-based: prioriza por QoS global |
+| `TUXWARP_LOAD_BALANCE_ROUND_ROBIN` | 0 | Rotación cíclica equitativa entre NICs |
+| `TUXWARP_LOAD_BALANCE_WEIGHTED` | 1 | Basado en salud y error rate del adaptador |
+| `TUXWARP_LOAD_BALANCE_RATE_BASED` | 2 | Basado en bandwidth disponible por NIC |
+| `TUXWARP_LOAD_BALANCE_ADAPTIVE` | 3 | Combina round-robin con health check dinámico |
+| `TUXWARP_LOAD_BALANCE_LEAST_LATENCY` | 4 | Selecciona menor latency observada |
+| `TUXWARP_LOAD_BALANCE_QPOLICY` | 5 | Quality-based: prioriza por QoS global |
 
 **Uso:**
 
 ```c
-tuxrt_sirc_multi_nic_config_t cfg = {0};
+tuxwarp_sirc_multi_nic_config_t cfg = {0};
 cfg.max_adapters = 4;
-cfg.load_balance_algo = TUXRT_LOAD_BALANCE_ADAPTIVE;
+cfg.load_balance_algo = TUXWARP_LOAD_BALANCE_ADAPTIVE;
 cfg.enable_load_balancing = true;
 cfg.enable_failover = true;
 cfg.health_check_interval_ns = 1000000000ULL;  /* 1s */
 cfg.failure_threshold = 5;
 cfg.recovery_timeout_ms = 5000;
 
-tuxrt_sirc_t* sirc;
-tuxrt_sirc_create_multi(&cfg, 4, &sirc);
+tuxwarp_sirc_t* sirc;
+tuxwarp_sirc_create_multi(&cfg, 4, &sirc);
 ```
 
 #### 13.14.3 Circuit Breaker y detección de fallos
@@ -1991,7 +1978,7 @@ typedef struct {
     uint32_t packet_received;
     uint32_t packet_dropped;
     uint32_t seq_counter;
-} tuxrt_health_stats_t;
+} tuxwarp_health_stats_t;
 ```
 
 **Política de apertura:**
@@ -2003,47 +1990,47 @@ typedef struct {
 
 ```c
 typedef enum {
-    TUXRT_NIC_PRIORITY_CRITICAL = 0,  /* P0: emergency, ACK/NACK crítico */
-    TUXRT_NIC_PRIORITY_HIGH = 1,      /* P1: sync, heartbeat */
-    TUXRT_NIC_PRIORITY_NORMAL = 2,    /* P2: setpoints de control */
-    TUXRT_NIC_PRIORITY_LOW = 3,       /* P3: telemetría */
-    TUXRT_NIC_PRIORITY_BACKGROUND = 4 /* P4-P5: configuración, logs, bulk */
-} tuxrt_nic_priority_t;
+    TUXWARP_NIC_PRIORITY_CRITICAL = 0,  /* P0: emergency, ACK/NACK crítico */
+    TUXWARP_NIC_PRIORITY_HIGH = 1,      /* P1: sync, heartbeat */
+    TUXWARP_NIC_PRIORITY_NORMAL = 2,    /* P2: setpoints de control */
+    TUXWARP_NIC_PRIORITY_LOW = 3,       /* P3: telemetría */
+    TUXWARP_NIC_PRIORITY_BACKGROUND = 4 /* P4-P5: configuración, logs, bulk */
+} tuxwarp_nic_priority_t;
 ```
 
 #### 13.14.5 API principal multi-NIC
 
 ```c
 /* Enviar a través del adaptador más óptimo (balanceo automático) */
-tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
+tuxwarp_err_t tuxwarp_sirc_send_multi(tuxwarp_sirc_t* sirc,
                                    const uint8_t* data, size_t len,
-                                   tuxrt_timestamp_ns_t deadline,
+                                   tuxwarp_timestamp_ns_t deadline,
                                    size_t* out_used_index);
 
 /* Enviar con prioridad explícita (para QoS global) */
-tuxrt_err_t tuxrt_sirc_send_multi_priority(tuxrt_sirc_t* sirc,
+tuxwarp_err_t tuxwarp_sirc_send_multi_priority(tuxwarp_sirc_t* sirc,
                                             const uint8_t* data, size_t len,
-                                            tuxrt_nic_priority_t priority,
-                                            tuxrt_timestamp_ns_t deadline,
+                                            tuxwarp_nic_priority_t priority,
+                                            tuxwarp_timestamp_ns_t deadline,
                                             size_t* out_used_index);
 
 /* Recibir del adaptador activo con menor latencia */
-tuxrt_err_t tuxrt_sirc_recv_multi(tuxrt_sirc_t* sirc,
+tuxwarp_err_t tuxwarp_sirc_recv_multi(tuxwarp_sirc_t* sirc,
                                   uint8_t* buf, size_t* len,
-                                  tuxrt_timestamp_ns_t deadline);
+                                  tuxwarp_timestamp_ns_t deadline);
 
 /* Actualizar health de todos los adaptadores */
-void tuxrt_sirc_update_multi_health(tuxrt_sirc_t* sirc);
+void tuxwarp_sirc_update_multi_health(tuxwarp_sirc_t* sirc);
 
 /* Trigger failover manual */
-tuxrt_err_t tuxrt_sirc_trigger_failover(tuxrt_sirc_t* sirc, tuxrt_transport_type_t target);
+tuxwarp_err_t tuxwarp_sirc_trigger_failover(tuxwarp_sirc_t* sirc, tuxwarp_transport_type_t target);
 
 /* Failover a una interfaz específica */
-tuxrt_err_t tuxrt_sirc_failover_to_interface(tuxrt_sirc_t* sirc, const char* ifname);
+tuxwarp_err_t tuxwarp_sirc_failover_to_interface(tuxwarp_sirc_t* sirc, const char* ifname);
 
 /* Estadísticas agregadas */
-tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
-                                           tuxrt_multi_nic_aggregate_stats_t* out_stats);
+tuxwarp_err_t tuxwarp_sirc_get_aggregate_stats(tuxwarp_sirc_t* sirc,
+                                           tuxwarp_multi_nic_aggregate_stats_t* out_stats);
 ```
 
 #### 13.14.6 Fast Channel Switching (Warm Standby)
@@ -2052,10 +2039,10 @@ Para failover ultra-rápido (< 100 µs):
 
 ```c
 /* Pre-activar un adaptador para failover ultra-rápido (warm standby) */
-tuxrt_err_t tuxrt_sirc_prepare_failover(tuxrt_sirc_t* sirc, size_t index);
+tuxwarp_err_t tuxwarp_sirc_prepare_failover(tuxwarp_sirc_t* sirc, size_t index);
 
 /* Verificar si failover está listo */
-bool tuxrt_sirc_is_failover_ready(tuxrt_sirc_t* sirc, size_t index);
+bool tuxwarp_sirc_is_failover_ready(tuxwarp_sirc_t* sirc, size_t index);
 ```
 
 #### 13.14.7 Ejemplo completo multi-NIC
@@ -2065,52 +2052,52 @@ bool tuxrt_sirc_is_failover_ready(tuxrt_sirc_t* sirc, size_t index);
 
 int main(void) {
     /* Configuración multi-NIC con 2 interfaces EtherTux */
-    tuxrt_sirc_multi_nic_config_t cfg = {0};
+    tuxwarp_sirc_multi_nic_config_t cfg = {0};
     cfg.max_adapters = 2;
-    cfg.load_balance_algo = TUXRT_LOAD_BALANCE_ADAPTIVE;
+    cfg.load_balance_algo = TUXWARP_LOAD_BALANCE_ADAPTIVE;
     cfg.enable_load_balancing = true;
     cfg.enable_failover = true;
     cfg.health_check_interval_ns = 500000000ULL;  /* 500ms */
     cfg.failure_threshold = 3;
     cfg.recovery_timeout_ms = 2000;
 
-    tuxrt_sirc_t* sirc;
-    if (tuxrt_sirc_create_multi(&cfg, 2, &sirc) != TUXRT_OK) {
+    tuxwarp_sirc_t* sirc;
+    if (tuxwarp_sirc_create_multi(&cfg, 2, &sirc) != TUXWARP_OK) {
         return -1;
     }
 
     /* Registrar primera NIC */
-    tuxrt_transport_adapter_config_t cfg1 = {0};
-    cfg1.type = TUXRT_TRANSPORT_ETHERTUX;
+    tuxwarp_transport_adapter_config_t cfg1 = {0};
+    cfg1.type = TUXWARP_TRANSPORT_ETHERTUX;
     cfg1.device_path = "enp2s0";
     cfg1.enable_multi_nic = true;
-    tuxrt_sirc_register_ethertux(sirc, &cfg1);
+    tuxwarp_sirc_register_ethertux(sirc, &cfg1);
 
     /* Registrar segunda NIC */
-    tuxrt_transport_adapter_config_t cfg2 = {0};
-    cfg2.type = TUXRT_TRANSPORT_ETHERTUX;
+    tuxwarp_transport_adapter_config_t cfg2 = {0};
+    cfg2.type = TUXWARP_TRANSPORT_ETHERTUX;
     cfg2.device_path = "enp3s0";
     cfg2.enable_multi_nic = true;
     cfg2.priority = 1;  /* Menor prioridad */
-    tuxrt_sirc_register_ethertux(sirc, &cfg2);
+    tuxwarp_sirc_register_ethertux(sirc, &cfg2);
 
     /* Bucle principal con balanceo automático */
     uint8_t buffer[256];
     while (running) {
         /* Enviar datos - balanceo automático por health/latency */
         size_t used_idx;
-        tuxrt_sirc_send_multi_priority(sirc, data, len,
-                                       TUXRT_NIC_PRIORITY_NORMAL, 0, &used_idx);
+        tuxwarp_sirc_send_multi_priority(sirc, data, len,
+                                       TUXWARP_NIC_PRIORITY_NORMAL, 0, &used_idx);
 
         /* Recibir respuesta */
         size_t buf_len = sizeof(buffer);
-        tuxrt_sirc_recv_multi(sirc, buffer, &buf_len, 1000000);  /* 1ms timeout */
+        tuxwarp_sirc_recv_multi(sirc, buffer, &buf_len, 1000000);  /* 1ms timeout */
 
         /* Monitorear health */
-        tuxrt_sirc_update_multi_health(sirc);
+        tuxwarp_sirc_update_multi_health(sirc);
     }
 
-    tuxrt_sirc_destroy_multi(sirc);
+    tuxwarp_sirc_destroy_multi(sirc);
     return 0;
 }
 ```
@@ -2130,7 +2117,7 @@ adaptadores NIC.
 - **Circuit Breaker**: Protección contra fallos en cascada (CLOSED/OEPN/HALF_OPEN)
 
 **Selección O(1) de envío:**
-- `tuxrt_sirc_send_multi()`: Selecciona el adaptador óptimo en tiempo constante
+- `tuxwarp_sirc_send_multi()`: Selecciona el adaptador óptimo en tiempo constante
   basándose en health stats, latency y prioridad QoS
 - Algoritmos soportados:
   - Round-robin: índice `(next_idx + 1) % n_adapters`
@@ -2141,22 +2128,22 @@ adaptadores NIC.
   - QoS policy: priorización por clase P0-P5 global
 
 **Selección O(1) de recepción:**
-- `tuxrt_sirc_recv_multi()`: Recibe del adaptador activo con menor latencia
+- `tuxwarp_sirc_recv_multi()`: Recibe del adaptador activo con menor latencia
 - Monitorea latencia por adaptador y selecciona el más rápido
-- Actualización posterior: `tuxrt_sirc_update_multi_health()`
+- Actualización posterior: `tuxwarp_sirc_update_multi_health()`
 
 **Failover O(1):**
-- `tuxrt_sirc_trigger_failover()`: Cambia de adaptador fallido a standby en O(1)
+- `tuxwarp_sirc_trigger_failover()`: Cambia de adaptador fallido a standby en O(1)
 - Warm standby: adaptador pre-activado para failover < 100 µs
 - Circuit breaker OPEN/CLOSED transitions son operaciones atómicas O(1)
 
 **API principal:**
-- `tuxrt_sirc_send_multi()`: Envío O(1) a adaptador óptimo
-- `tuxrt_sirc_send_multi_priority()`: Envío O(1) con prioridad explícita
-- `tuxrt_sirc_recv_multi()`: Recepción O(1) del adaptador activo
-- `tuxrt_sirc_update_multi_health()`: Actualización O(1) stats de todos adaptadores
-- `tuxrt_sirc_prepare_failover()`: Preparación O(1) para warm standby
-- `tuxrt_sirc_is_failover_ready()`: Verificación O(1) de ready state
+- `tuxwarp_sirc_send_multi()`: Envío O(1) a adaptador óptimo
+- `tuxwarp_sirc_send_multi_priority()`: Envío O(1) con prioridad explícita
+- `tuxwarp_sirc_recv_multi()`: Recepción O(1) del adaptador activo
+- `tuxwarp_sirc_update_multi_health()`: Actualización O(1) stats de todos adaptadores
+- `tuxwarp_sirc_prepare_failover()`: Preparación O(1) para warm standby
+- `tuxwarp_sirc_is_failover_ready()`: Verificación O(1) de ready state
 
 **Beneficios:**
 - Tiempo de selección de adaptador independiente del número de NICs (O(1))
@@ -2171,7 +2158,7 @@ Estado global: **10 suites / 577 aserciones** (30 nuevas pruebas multi-NIC), bui
 advertencias.
 
 Pruebas nuevas incluyen:
-- `tuxrt_sirc_create_multi`, `tuxrt_sirc_send_mult`, `tuxrt_sirc_recv_multi`
+- `tuxwarp_sirc_create_multi`, `tuxwarp_sirc_send_mult`, `tuxwarp_sirc_recv_multi`
 - Algoritmos de balanceo: round-robin, weighted, rate-based, adaptive, least-latency, qpolicy
 - Circuit breaker: OPEN/CLOSED/HALF_OPEN state transitions
 - Failover manual y automático con warm standby
@@ -3076,7 +3063,6 @@ watch -n1 'cat /proc/interrupts | head -20'
 - ✅ HAL: CRC-32C por instrucción, GF(2^8), Reed-Solomon SIMD, PHC/Launch Time
 - ✅ Maestro EtherCAT autónomo (`AF_PACKET`/`0x88A4`): escaneo, SM/FMMU, ESM, DC, CoE/SDO, WKC, redundancia
 - ✅ EtherTux v0.1.0 (`0x88B5`): cabecera de 26 B, QoS P0–P5, LAPM, FEC, ET-ESM, ET-Sync, ET-WKC/topología, ET-MBX, FRM, Flow Aggregator, anillo TX
-- ✅ Integración como proveedor (`tuxrt_provider_descriptor`) y puente desacoplado
 - ✅ 10 suites de test / 547 aserciones; 320 símbolos `*`
 
 **Medido en el host de referencia (AMD Ryzen 7 4800H, Linux 7.2.11):**

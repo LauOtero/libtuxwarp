@@ -4,13 +4,14 @@
  * El esclavo EtherTux:
  *   - Recibe tramas de difusión y unicast (destino = su MAC local/LAA).
  *   - Responde a Discovery, Sync, Heartbeat y StateChange.
- *   - Filtra tramas por destino y valida CRC-32C.
+ *   - Filtra tramas por destino y valida CRC-32/IEEE 802.3.
  *   - Usa el mismo datapath que el maestro (anillo PACKET_TX_RING opcional).
  *
  * Diseño: el esclavo es un estado finito simple (INIT, CONFIG, SAFE, OP, FAULT)
  * y no mantiene vista del planificador (se sincroniza con el maestro).
  */
 #include "et_internal.h"
+#include "simd.h"   /* simd_memcpy: copia con dispatch runtime */
 
 #include <string.h>
 #include <stdio.h>
@@ -145,7 +146,7 @@ static status_t et_slave_build_frame(et_slave_t* slave,
     h.tx_timestamp = tx_ns;
     h.wkc = 0; /* El esclavo no lleva contador de tramas enviadas */
 
-    /* Calcular CRC-32C */
+    /* Calcular CRC-32/IEEE 802.3 */
     uint32_t crc = et_crc(&h, payload, len);
     h.crc32 = crc;
 
@@ -220,7 +221,6 @@ int et_slave_recv(et_slave_t* slave,
 
     /* Buffer para Ethernet header + EtherTux header */
     uint8_t frame[ET_MAX_FRAME];
-    uint8_t* payload_ptr = frame + ET_ETH_HDR_SIZE;
 
     int n = et_socket_recv(&slave->port, frame, sizeof(frame), timeout_us, NULL);
     if (n < 0) {
@@ -274,63 +274,11 @@ int et_slave_recv(et_slave_t* slave,
     /* Copiar payload si hay espacio */
     uint32_t payload_len = parsed - ET_ETH_HDR_SIZE - ET_HEADER_SIZE;
     if (payload_len > 0 && payload != NULL && bufsize >= payload_len) {
-        memcpy(payload, pld_ptr, payload_len);
+        simd_memcpy(payload, pld_ptr, (size_t)payload_len);
     }
 
     slave->stats.frames_rx++;
     slave->stats.bytes_rx += n;
 
     return (int)payload_len;
-}
-
-/* ------------------------------------------------------------------
-/* Estado esclavo (ET-ESM simple)
- * ------------------------------------------------------------------ */
-
-static status_t et_esm_slave_transition(et_slave_t* slave, et_state_t next) {
-    if (slave == NULL) {
-        return ERROR_INVALID;
-    }
-
-    et_state_t current = (et_state_t)slave->esm_state;
-
-    /* Transiciones válidas:
-     * INIT -> CONFIG (tras Discovery)
-     * CONFIG -> SAFE (tras mailbox vacío y sin Discovery pendiente)
-     * SAFE -> OP (transición del maestro via StateChange)
-     * OP -> FAULT (error crítico)
-     * FAULT -> INIT (reset manual o timeout)
-     * Cualquier estado -> FAULT (error)
-     */
-
-    if (current == next) {
-        return SUCCESS;
-    }
-
-    if (current == ET_STATE_INIT && next == ET_STATE_CONFIG) {
-        slave->esm_state = ET_STATE_CONFIG;
-        return SUCCESS;
-    }
-
-    if (current == ET_STATE_CONFIG && next == ET_STATE_SAFE) {
-        slave->esm_state = ET_STATE_SAFE;
-        return SUCCESS;
-    }
-
-    if (current == ET_STATE_SAFE && next == ET_STATE_OP) {
-        slave->esm_state = ET_STATE_OP;
-        return SUCCESS;
-    }
-
-    if (current == ET_STATE_OP && next == ET_STATE_FAULT) {
-        slave->esm_state = ET_STATE_FAULT;
-        return SUCCESS;
-    }
-
-    if (current == ET_STATE_FAULT && next == ET_STATE_INIT) {
-        slave->esm_state = ET_STATE_INIT;
-        return SUCCESS;
-    }
-
-    return ERROR_STATE;
 }

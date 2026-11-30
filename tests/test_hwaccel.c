@@ -2,12 +2,18 @@
  * test_hwaccel.c — Validación de la HAL de aceleración por hardware.
  *
  * Comprueba, SIN requerir hardware de red:
- *   - CRC-32C contra el vector estándar y contra el fallback software,
+ *   - CRC-32/IEEE 802.3 (CRC de la PDU) contra vector estándar y referencia SW,
+ *   - CRC-32C (heredado) contra vector estándar y contra referencia software,
+ *   - paridad de todos los backends CRC (IEEE y C) disponibles,
  *   - álgebra de GF(2^8),
- *   - codificación/decodificación FEC Reed-Solomon con borrados (RS(10,8) y
- *     RS(16,8)), incluida la reconstrucción de todos los bloques posibles,
+ *   - codificación/decodificación FEC Reed-Solomon con borrados
+ *     (RS(10,8), RS(16,8)), incluida reconstrucción total,
  *   - determinismo de la codificación,
- *   - detección de capacidades.
+ *   - detección de capacidades,
+ *   - timestamping: monotónico vs hardware, NUNCA bloqueante.
+ *
+ * En CI sin NIC, sin /dev/ptp*, sin CAP_NET_RAW y sin /sys ni /proc,
+ * TODOS los tests terminan en microsegundos.
  */
 #include "hwaccel.h"
 #include "libtuxwarp.h"
@@ -41,6 +47,41 @@ static uint32_t rng_next(void) {
 
 /* ------------------------------------------------------------------ */
 
+static void test_crc32_ieee(void) {
+    printf("\nRunning CRC-32/IEEE 802.3 tests...\n");
+
+    const char* vector = "123456789";
+    TEST_ASSERT(crc32(vector, 9u) == 0xCBF43926u,
+                "CRC-32/IEEE(\"123456789\") should be 0xCBF43926");
+    TEST_ASSERT(crc32_sw(vector, 9u) == 0xCBF43926u,
+                "software CRC-32/IEEE should match the standard vector");
+    TEST_ASSERT(crc32("", 0u) == 0u,
+                "CRC-32/IEEE of empty input should be 0");
+
+    uint8_t buf[517];
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        buf[i] = (uint8_t)rng_next();
+    }
+    bool all_match = true;
+    for (size_t len = 0; len <= sizeof(buf); len++) {
+        if (crc32(buf, len) != crc32_sw(buf, len)) {
+            all_match = false;
+            break;
+        }
+    }
+    TEST_ASSERT(all_match, "hardware and software CRC-32/IEEE should agree for all lengths");
+
+    uint32_t before = crc32(buf, sizeof(buf));
+    buf[100] ^= 0x01u;
+    uint32_t after = crc32(buf, sizeof(buf));
+    TEST_ASSERT(before != after, "CRC-32/IEEE should detect a single-bit change");
+
+    /* El CRC de la PDU (IEEE) y el heredado (Castagnoli) usan polinomios
+     * distintos y DEBEN dar valores distintos sobre la misma entrada. */
+    TEST_ASSERT(crc32(vector, 9u) != crc32c(vector, 9u),
+                "CRC-32/IEEE and CRC-32C should be distinct polynomials");
+}
+
 static void test_crc32c(void) {
     printf("\nRunning CRC-32C tests...\n");
 
@@ -52,7 +93,6 @@ static void test_crc32c(void) {
     TEST_ASSERT(crc32c("", 0u) == 0u,
                 "CRC-32C of empty input should be 0");
 
-    /* HW y SW deben coincidir para cualquier longitud (incluidas las colas). */
     uint8_t buf[517];
     for (size_t i = 0; i < sizeof(buf); i++) {
         buf[i] = (uint8_t)rng_next();
@@ -66,7 +106,6 @@ static void test_crc32c(void) {
     }
     TEST_ASSERT(all_match, "hardware and software CRC-32C should agree for all lengths");
 
-    /* Sensibilidad: un bit alterado cambia el CRC. */
     uint32_t before = crc32c(buf, sizeof(buf));
     buf[100] ^= 0x01u;
     uint32_t after = crc32c(buf, sizeof(buf));
@@ -89,7 +128,6 @@ static void test_gf8(void) {
     }
     TEST_ASSERT(inverse_ok, "every non-zero element should have a multiplicative inverse");
 
-    /* Conmutatividad y distributividad sobre una muestra. */
     bool algebra_ok = true;
     for (unsigned a = 1; a < 40; a++) {
         for (unsigned b = 1; b < 40; b++) {
@@ -103,7 +141,6 @@ static void test_gf8(void) {
     TEST_ASSERT(algebra_ok, "GF(2^8) multiplication should be commutative");
 }
 
-/* Codifica, borra hasta n-k bloques y verifica la reconstrucción. */
 static void rs_roundtrip(uint8_t k, uint8_t n, const unsigned* drop, unsigned drop_count,
                          const char* label) {
     enum { LEN = 137 };
@@ -128,7 +165,6 @@ static void rs_roundtrip(uint8_t k, uint8_t n, const unsigned* drop, unsigned dr
     status_t st = rs_encode(k, n, data_ptrs, parity_ptrs, LEN);
     TEST_ASSERT(st == SUCCESS, label);
 
-    /* Determinismo: repetir la codificación da exactamente lo mismo. */
     uint8_t parity2[RS_MAX_N][LEN];
     uint8_t* parity2_ptrs[RS_MAX_N];
     for (unsigned j = 0; j < (unsigned)(n - k); j++) {
@@ -143,7 +179,6 @@ static void rs_roundtrip(uint8_t k, uint8_t n, const unsigned* drop, unsigned dr
     }
     TEST_ASSERT(deterministic, "RS encoding should be deterministic");
 
-    /* Copia el código completo y borra los bloques indicados. */
     bool present[RS_MAX_N];
     for (unsigned c = 0; c < n; c++) {
         if (c < k) {
@@ -157,7 +192,7 @@ static void rs_roundtrip(uint8_t k, uint8_t n, const unsigned* drop, unsigned dr
     for (unsigned d = 0; d < drop_count; d++) {
         unsigned idx = drop[d];
         present[idx] = false;
-        memset(blocks[idx], 0xAA, LEN);   /* basura: debe sobrescribirse */
+        memset(blocks[idx], 0xAA, LEN);
     }
 
     st = rs_decode(k, n, block_ptrs, present, LEN);
@@ -179,21 +214,17 @@ static void rs_roundtrip(uint8_t k, uint8_t n, const unsigned* drop, unsigned dr
 static void test_rs(void) {
     printf("\nRunning Reed-Solomon FEC tests...\n");
 
-    /* RS(10,8): recupera 2 borrados cualesquiera. */
     const unsigned drop_light[] = { 2u, 5u };
     rs_roundtrip(8u, 10u, drop_light, 2u, "RS(10,8) encoding should succeed");
 
-    /* RS(16,8): todos los datos perdidos (8 borrados = los 8 primeros). */
     const unsigned drop_all_data[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
     rs_roundtrip(8u, 16u, drop_all_data, 8u,
                  "RS(16,8) encoding should succeed and recover all data blocks");
 
-    /* RS(16,8): solo paridad perdida. */
     const unsigned drop_all_parity[] = { 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u };
     rs_roundtrip(8u, 16u, drop_all_parity, 8u,
                  "RS(16,8) should tolerate losing all parity blocks");
 
-    /* Parámetros inválidos. */
     const uint8_t* dp[8] = { 0 };
     uint8_t* pp[8] = { 0 };
     TEST_ASSERT(rs_encode(0u, 10u, dp, pp, 8u) == ERROR_INVALID,
@@ -204,7 +235,6 @@ static void test_rs(void) {
                     == ERROR_INVALID,
                 "n > RS_MAX_N should be rejected");
 
-    /* Demasiados borrados: irrecuperable. */
     enum { LEN = 16 };
     uint8_t blocks[16][LEN];
     uint8_t* bp[16];
@@ -213,7 +243,7 @@ static void test_rs(void) {
         bp[c] = blocks[c];
         present[c] = true;
     }
-    for (unsigned c = 0; c < 9u; c++) {   /* 9 > n-k = 8 */
+    for (unsigned c = 0; c < 9u; c++) {
         present[c] = false;
     }
     TEST_ASSERT(rs_decode(8u, 16u, bp, present, LEN) == ERROR_CORRUPT,
@@ -251,15 +281,8 @@ static void test_caps(void) {
                 "probe(NULL) should be rejected");
     TEST_ASSERT(hw_caps_for_interface("lo", NULL) == ERROR_INVALID,
                 "probe(..., NULL) should be rejected");
-
-    TEST_ASSERT(tx_timestamp_ns() != 0u, "TX timestamp should be non-zero");
 }
 
-/*
- * Todos los backends de CRC-32C disponibles deben reproducir exactamente la
- * referencia software (mismas longitudes, mismas semillas). Se ejercita cada
- * uno por separado y se restaura al final el que estaba activo.
- */
 static void test_crc_backends(void) {
     printf("\nRunning CRC-32C backend tests...\n");
 
@@ -284,7 +307,7 @@ static void test_crc_backends(void) {
     uint32_t tested = 0u;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (crc32c_force_backend(names[i]) != SUCCESS) {
-            continue;   /* no disponible en esta CPU */
+            continue;
         }
         tested++;
         bool ok = true;
@@ -311,15 +334,249 @@ static void test_crc_backends(void) {
                 "an unknown backend should be rejected");
 }
 
+static void test_crc32_backends(void) {
+    printf("\nRunning CRC-32/IEEE backend tests...\n");
+
+    static const char* names[] = { "pclmul", "vpclmul", "avx2-sw16", "sw16",
+                                   "armv8-crc", "pmull", "neon-sw16", "slice-by-8" };
+    const char* active = crc32_active_backend();
+    printf("  backend activo: %s\n", active);
+    TEST_ASSERT(active != NULL, "the active CRC-32/IEEE backend should be reported");
+
+    const char* failing = NULL;
+    uint32_t failures = crc32_selftest(&failing);
+    if (failures != 0u) {
+        printf("  primer backend que falla: %s\n", failing ? failing : "?");
+    }
+    TEST_ASSERT(failures == 0u, "every detected CRC-32/IEEE backend should match the reference");
+
+    uint8_t buf[2048];
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        buf[i] = (uint8_t)rng_next();
+    }
+
+    uint32_t tested = 0u;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (crc32_force_backend(names[i]) != SUCCESS) {
+            continue;
+        }
+        tested++;
+        bool ok = true;
+        for (size_t len = 0; len <= sizeof(buf) && ok; len++) {
+            const uint32_t seeds[3] = { 0u, 0xFFFFFFFFu, 0xA5A5A5A5u };
+            for (unsigned s = 0; s < 3u; s++) {
+                if (crc32_raw(seeds[s], buf, len)
+                        != crc32_sw_raw(seeds[s], buf, len)) {
+                    ok = false;
+                    printf("  %s falla con len=%zu seed=%08x\n", names[i], len, seeds[s]);
+                    break;
+                }
+            }
+        }
+        char msg[96];
+        (void)snprintf(msg, sizeof(msg), "backend '%s' should match the software reference", names[i]);
+        TEST_ASSERT(ok, msg);
+    }
+    TEST_ASSERT(tested >= 1u, "at least one CRC-32/IEEE backend should be available");
+
+    TEST_ASSERT(crc32_force_backend(active) == SUCCESS,
+                "the original backend should be restored");
+    TEST_ASSERT(crc32_force_backend("no-existe") == ERROR_NOTSUP,
+                "an unknown backend should be rejected");
+}
+
+/*
+ * TEST DE CROSSOVER CRC-32/IEEE (CRC de la PDU EtherTux).
+ *
+ * La HAL elige entre DOS rutas bit-exactas según la longitud: una corta
+ * (cabecera EtherTux de 26 B, p. ej. slice-by-8) y una grande (MTU, p. ej.
+ * pclmul), con el umbral medido y congelado en hwaccel_init(). Este test
+ * comprueba que:
+ *   1. el umbral reportado es coherente (cabeza de 26 B en la ruta corta, sin
+ *      superar la MTU Ethernet),
+ *   2. el resultado NO depende de la ruta: barrido bit-exacto alrededor del
+ *      umbral y en todo el rango de MTU de EtherTux,
+ *   3. crc32_force_backend() fija UNA ruta y desactiva el crossover
+ *      (reproducibilidad), manteniéndose bit-exacto.
+ *
+ * Se ejecuta ANTES de test_crc32_backends(): éste fuerza un backend y deja el
+ * crossover desactivado (no hay API de "re-armado"), por lo que es aquí donde
+ * el dispatch por longitud está aún activo tal y como salió de init.
+ */
+static void test_crc32_crossover(void) {
+    printf("\nRunning CRC-32/IEEE crossover dispatch tests...\n");
+
+    const char* active = crc32_active_backend();
+    const char* mid    = crc32_mid_backend();
+    const char* small  = crc32_small_backend();
+    const size_t t1 = crc32_crossover();
+    const size_t t2 = crc32_crossover2();
+    printf("  ruta grande=%s  ruta media=%s  ruta corta=%s  umbrales=%zu/%zu B\n",
+           active ? active : "?", mid ? mid : "?", small ? small : "?", t1, t2);
+
+    TEST_ASSERT(active != NULL && mid != NULL && small != NULL,
+                "the three CRC routes should be reported");
+    TEST_ASSERT(t1 == 0u || t1 > 26u,
+                "the EtherTux header (26 B) must stay on the small route");
+    TEST_ASSERT(t2 == 0u || t2 <= 1518u,
+                "the crossover threshold should never exceed the Ethernet MTU");
+    TEST_ASSERT(t1 == 0u || t2 == 0u || t2 > t1,
+                "the two crossover thresholds must be strictly ordered");
+    /* Coherencia de bandas: con despacho activo, cada banda difiere de la de
+     * arriba (no se publica un umbral entre rutas idénticas). */
+    if (t1 != 0u) {
+        const char* above = (t2 != 0u) ? mid : active;
+        TEST_ASSERT(strcmp(small, above) != 0,
+                    "an active short band implies a distinct route above it");
+    }
+    if (t2 != 0u) {
+        TEST_ASSERT(strcmp(mid, active) != 0,
+                    "an active mid band implies a distinct large route");
+    }
+
+    static const uint32_t seeds[3] = { 0u, 0xFFFFFFFFu, 0xA5A5A5A5u };
+
+    /* Cabeza EtherTux: 26 B con el campo del CRC a cero (forma encadenada). */
+    uint8_t header[26];
+    for (size_t i = 0; i < sizeof(header); i++) {
+        header[i] = (uint8_t)rng_next();
+    }
+    bool head_ok = true;
+    for (unsigned s = 0; s < 3u; s++) {
+        if (crc32_raw(seeds[s], header, sizeof(header))
+                != crc32_sw_raw(seeds[s], header, sizeof(header))) {
+            head_ok = false;
+        }
+    }
+    TEST_ASSERT(head_ok, "the 26-byte EtherTux header must be bit-exact on its route");
+
+    uint8_t buf[1518];
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        buf[i] = (uint8_t)rng_next();
+    }
+
+    /* Barrido corto 0..256 B: cruza el umbral medido (<48 B en este host). */
+    bool exact = true;
+    for (size_t len = 0; len <= 256u && exact; len++) {
+        for (unsigned s = 0; s < 3u; s++) {
+            if (crc32_raw(seeds[s], buf, len) != crc32_sw_raw(seeds[s], buf, len)) {
+                printf("  mismatch en len=%zu seed=%08x\n", len, seeds[s]);
+                exact = false;
+                break;
+            }
+        }
+    }
+    TEST_ASSERT(exact, "short-range CRC-32/IEEE must be bit-exact across the crossover");
+
+    /* Barrido de MTU EtherTux 1400..1518 B: todo en el régimen grande. */
+    exact = true;
+    for (size_t len = 1400u; len <= sizeof(buf) && exact; len++) {
+        for (unsigned s = 0; s < 3u; s++) {
+            if (crc32_raw(seeds[s], buf, len) != crc32_sw_raw(seeds[s], buf, len)) {
+                printf("  mismatch en len=%zu seed=%08x\n", len, seeds[s]);
+                exact = false;
+                break;
+            }
+        }
+    }
+    TEST_ASSERT(exact, "MTU-range CRC-32/IEEE must be bit-exact across the crossover");
+
+    /* (3) Forzar la ruta corta debe desactivar el crossover y seguir exacto. */
+    bool forced_ok = false;
+    if (small != NULL && crc32_force_backend(small) == SUCCESS) {
+        forced_ok = (crc32_crossover() == 0u);
+    }
+    TEST_ASSERT(forced_ok, "forcing a backend should disable the crossover");
+
+    bool forced_exact = true;
+    for (size_t len = 0; len <= 256u && forced_exact; len++) {
+        for (unsigned s = 0; s < 3u; s++) {
+            if (crc32_raw(seeds[s], buf, len) != crc32_sw_raw(seeds[s], buf, len)) {
+                forced_exact = false;
+                break;
+            }
+        }
+    }
+    TEST_ASSERT(forced_exact, "the forced single route must remain bit-exact");
+
+    /* Restaurar la ruta ganadora para el resto de la suite (crossover queda
+     * desactivado: no existe API de re-armado; la bit-exactitud se conserva). */
+    if (active != NULL) {
+        TEST_ASSERT(crc32_force_backend(active) == SUCCESS,
+                    "the measured backend should be restored");
+    }
+}
+
+/*
+ * TEST ANTI-CUELGUE: verifica que NINGUNA función de la HAL se bloquea
+ * cuando falta hardware. Todos los casos deben completar en µs.
+ *
+ * En CI sin /dev/ptp*, sin /sys montado o sin CAP_NET_RAW, tx_hw_timestamp_ns
+ * devuelve ERROR_NOTSUP inmediatamente.
+ */
+static void test_hw_timestamp(void) {
+    printf("\nRunning hardware-timestamp anti-hang tests...\n");
+
+    /* (1) tx_timestamp_ns NUNCA toca la red: 1000 llamadas seguidas. */
+    uint64_t prev = tx_timestamp_ns();
+    TEST_ASSERT(prev != 0u, "tx_timestamp_ns() should be non-zero");
+    bool mono = true;
+    for (int i = 0; i < 1000; i++) {
+        uint64_t t = tx_timestamp_ns();
+        if (t < prev) { mono = false; break; }
+        prev = t;
+    }
+    TEST_ASSERT(mono, "tx_timestamp_ns() should be monotonic and non-blocking");
+
+    /* (2) Interfaz "lo" sin PHC: ERROR_NOTSUP en µs, JAMÁS bloquea. */
+    uint64_t hwts = 0xDEADBEEFCAFEBABEull;
+    status_t st = tx_hw_timestamp_ns("lo", &hwts);
+    TEST_ASSERT(st == ERROR_NOTSUP,
+                "tx_hw_timestamp_ns('lo') should report ERROR_NOTSUP (no PHC)");
+    TEST_ASSERT(hwts == 0u,
+                "on failure tx_hw_timestamp_ns() should zero *out");
+
+    /* (3) Interfaz inexistente: ERROR_INVALID inmediato. */
+    st = tx_hw_timestamp_ns("nonexistent9999", &hwts);
+    TEST_ASSERT(st == ERROR_INVALID,
+                "tx_hw_timestamp_ns(missing) should report ERROR_INVALID");
+
+    /* (4) ifname NULL: fallback monotónico, SUCCESS. */
+    st = tx_hw_timestamp_ns(NULL, &hwts);
+    TEST_ASSERT(st == SUCCESS && hwts != 0u,
+                "tx_hw_timestamp_ns(NULL) should fall back to CLOCK_MONOTONIC");
+
+    /* (5) out==NULL: prueba de existencia sin escribir. */
+    st = tx_hw_timestamp_ns("lo", NULL);
+    TEST_ASSERT(st == ERROR_NOTSUP || st == SUCCESS,
+                "tx_hw_timestamp_ns('lo', NULL) should probe without writing");
+
+    /* (6) hwaccel_has_hw_timestamp es O(µs) sobre "lo". */
+    bool has = hwaccel_has_hw_timestamp("lo");
+    TEST_ASSERT(has == false, "loopback should never report a PHC");
+
+    /* (7) Interfaz USB nunca debe reportar PHC. */
+    hw_caps_t caps;
+    st = hw_caps_for_interface("lo", &caps);
+    if (st == SUCCESS) {
+        TEST_ASSERT(caps.phc == false, "loopback should never report a PHC");
+        TEST_ASSERT(caps.is_usb_bus == false, "loopback is never on a USB bus");
+    }
+}
+
 int main(void) {
     printf("libtuxwarp Hardware Acceleration Test Suite v%s\n", VERSION);
     printf("================================================\n");
 
+    test_crc32_ieee();
+    test_crc32_crossover();
+    test_crc32_backends();
     test_crc32c();
     test_crc_backends();
     test_gf8();
     test_rs();
     test_caps();
+    test_hw_timestamp();
 
     printf("\n================================================\n");
     printf("Tests: %d/%d passed\n", test_passed, test_count);

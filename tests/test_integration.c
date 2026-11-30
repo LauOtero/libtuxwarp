@@ -1,14 +1,13 @@
 /*
- * test_integration.c — Validación de la coexistencia con `libtuxrt_core` (F7).
+ * test_integration.c — Validación del puente de eventos de libtuxwarp (F7).
  *
- *   - Puente de eventos libtuxwarp → sink externo (desacoplado de tuxrt_*).
+ *   - Puente de eventos libtuxwarp → sink externo (genérico y desacoplado).
  *   - Contadores del puente (OB-2) y trazas (OB-1).
- *   - Coexistencia de espacios de nombres `*` / `tuxrt_*`.
+ *   - Espacio de nombres propio de la biblioteca (`tuxwarp_`).
  *   - Pool de memoria opaco (creación/liberación por API pública).
  *
- * El enlace con libtuxrt_core es UNIDIRECCIONAL (consumidor -> proveedor) y se
- * declara con el contrato TuxRT Provider ABI (`tuxrt_provider.h`), publicado
- * por CMake vía `tuxrt_provide()`; libtuxwarp no enlaza a libtuxrt_core.
+ * libtuxwarp es autocontenida: el puente sólo depende del sink que conecte el
+ * consumidor, sin acoplamiento a ninguna librería core.
  */
 #include "tuxrt.h"
 #include "mem.h"
@@ -115,13 +114,13 @@ static void test_mem_pool_api(void) {
     TEST_ASSERT(true, "mem_pool_delete should be NULL-safe");
 }
 
-static void test_namespace_coexistence(void) {
-    printf("\nRunning namespace coexistence tests...\n");
+static void test_namespace_info(void) {
+    printf("\nRunning namespace info tests...\n");
 
-    const char* info = tuxrt_namespace_info();
+    const char* info = tuxwarp_namespace_info();
     TEST_ASSERT(info != NULL, "namespace info should be available");
-    TEST_ASSERT(strstr(info, "") != NULL, "info should mention the  prefix");
-    TEST_ASSERT(strstr(info, "tuxrt_") != NULL, "info should mention the tuxrt_ prefix");
+    TEST_ASSERT(strstr(info, "libtuxwarp") != NULL, "info should mention libtuxwarp");
+    TEST_ASSERT(strstr(info, "tuxwarp_") != NULL, "info should mention the tuxwarp_ prefix");
     printf("  %s\n", info);
 }
 
@@ -224,7 +223,7 @@ int main(void) {
 
     test_abi_metadata();
     test_mem_pool_api();
-    test_namespace_coexistence();
+    test_namespace_info();
     test_bridge_roundtrip();
     test_bridge_rejection();
 

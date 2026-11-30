@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "mojo-tuxhubble": {
+      "type": "stdio",
+      "command": "/bin/bash",
+      "args": [
+        "${workspaceFolder}/.trae/start_mojo_mcp.sh",
+        "${workspaceFolder}"
+      ],
+      "env": {
+        "START_MCP_TIMEOUT_MS": "300000",
+        "RUN_MCP_TIMEOUT_MS": "900000",
+        "TRT_BACKEND": "auto",
+        "TRT_TIMEOUT": "900",
+        "TRT_MAX_OUTPUT": "65536",
+        "TRT_CACHE_TTL": "3600",
+        "TRT_VARIANT": "release"
+      }
+    },
+    "mojo-docs": {
+      "type": "http",
+      "url": "https://mojo-mcp.modular.com/mcp/",
+      "timeout": 60
+    }
+  }
+}

@@ -8,6 +8,7 @@
 #include "obs.h"
 #include "bounded.h"
 #include "ring.h"
+#include "tux_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,7 +291,7 @@ status_t selftest_ring(uint64_t total, lockfree_stats_t* out) {
     }
     memset(out, 0, sizeof(*out));
 
-    ring_t* ring = (ring_t*)aligned_alloc(CACHELINE,
+    ring_t* ring = (ring_t*)tux_aligned_alloc(CACHELINE,
                                                               sizeof(ring_t));
     if (!ring) {
         return ERROR_MEMORY;
@@ -307,7 +308,7 @@ status_t selftest_ring(uint64_t total, lockfree_stats_t* out) {
 
     ctx.seen = (_Atomic uint8_t*)calloc((size_t)total, sizeof(_Atomic uint8_t));
     if (!ctx.seen) {
-        free(ring);
+        tux_aligned_free(ring);
         return ERROR_MEMORY;
     }
 
@@ -328,7 +329,7 @@ status_t selftest_ring(uint64_t total, lockfree_stats_t* out) {
     out->lost = (total > got) ? (total - got) : 0;
 
     free((void*)ctx.seen);
-    free(ring);
+    tux_aligned_free(ring);
 
     return (out->lost == 0 && out->duplicates == 0) ? SUCCESS
                                                     : ERROR_CORRUPT;

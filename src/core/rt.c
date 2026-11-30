@@ -7,7 +7,15 @@
 #include <math.h>
 #include <string.h>
 #include <unistd.h>
-#include <sys/timerfd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#if TUX_PLATFORM_LINUX
+    #include <sys/timerfd.h>
+    #include <linux/watchdog.h>
+#endif
+#if TUX_PLATFORM_APPLE
+    #include <sys/event.h>   /* kqueue + EVFILT_TIMER (equivalente a timerfd) */
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* RT-6: histograma de latencia                                             */
@@ -192,8 +200,111 @@ bool watchdog_hw_available(void) {
     return access("/dev/watchdog", W_OK) == 0;
 }
 
+/* --- RS-4: watchdog de hardware (/dev/watchdog) -------------------------- */
+
+#if defined(__linux__)
+
+status_t watchdog_hw_open(watchdog_hw_t* wd, uint64_t timeout_ns) {
+    if (!wd || timeout_ns == 0) {
+        return ERROR_INVALID;
+    }
+    wd->fd = -1;
+    wd->timeout_s = 0;
+    wd->armed = false;
+
+    /* El driver expresa el timeout en segundos: redondeo hacia arriba, mínimo 1. */
+    uint64_t secs = (timeout_ns + 999999999ULL) / 1000000000ULL;
+    if (secs == 0ULL) {
+        secs = 1ULL;
+    }
+    if (secs > (uint64_t)INT32_MAX) {
+        return ERROR_INVALID;
+    }
+
+    int fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return ERROR_NO_HARDWARE;
+    }
+
+    int want = (int)secs;
+    if (ioctl(fd, WDIOC_SETTIMEOUT, &want) != 0) {
+        /* Algunos drivers no permiten cambiarlo: conservar el del driver. */
+        want = 0;
+        (void)ioctl(fd, WDIOC_GETTIMEOUT, &want);
+    }
+    if (want <= 0) {
+        want = (int)secs;
+    }
+
+    wd->fd = fd;
+    wd->timeout_s = (uint32_t)want;
+    wd->armed = true;
+    return SUCCESS;
+}
+
+status_t watchdog_hw_pet(watchdog_hw_t* wd) {
+    if (!wd || wd->fd < 0 || !wd->armed) {
+        return ERROR_STATE;
+    }
+    /* Alimentar el temporizador con 1 byte. El contenido es irrelevante SALVO
+     * 'V' (0x56), que dispara la "magic close" y desarmaría el watchdog; por eso
+     * se usa un byte distinto. */
+    static const char keepalive = '1';
+    if (write(wd->fd, &keepalive, 1) != (ssize_t)1) {
+        return ERROR_IO;
+    }
+    return SUCCESS;
+}
+
+status_t watchdog_hw_close(watchdog_hw_t* wd, bool disarm) {
+    if (!wd || wd->fd < 0) {
+        return ERROR_INVALID;
+    }
+    status_t rc = SUCCESS;
+    if (disarm) {
+        static const char magic = 'V'; /* magic close */
+        if (write(wd->fd, &magic, 1) != (ssize_t)1) {
+            rc = ERROR_IO;
+        }
+    }
+    close(wd->fd);
+    wd->fd = -1;
+    wd->timeout_s = 0;
+    wd->armed = false;
+    return rc;
+}
+
+#else /* !__linux__ */
+
+status_t watchdog_hw_open(watchdog_hw_t* wd, uint64_t timeout_ns) {
+    (void)timeout_ns;
+    if (!wd) {
+        return ERROR_INVALID;
+    }
+    wd->fd = -1;
+    wd->timeout_s = 0;
+    wd->armed = false;
+    return ERROR_NOTSUP;
+}
+
+status_t watchdog_hw_pet(watchdog_hw_t* wd) {
+    (void)wd;
+    return ERROR_NOTSUP;
+}
+
+status_t watchdog_hw_close(watchdog_hw_t* wd, bool disarm) {
+    (void)wd;
+    (void)disarm;
+    return ERROR_NOTSUP;
+}
+
+#endif /* __linux__ */
+
 /* ------------------------------------------------------------------------ */
-/* RT-8: tick periódico por timerfd                                         */
+/* RT-8: tick periódico e impulsable por sondeo                             */
+/*   Linux  : timerfd (CLOCK_MONOTONIC), descriptor pollable.               */
+/*   Darwin : kqueue + EVFILT_TIMER en nanosegundos; descriptor pollable    */
+/*            vía kevent(). Misma semántica de expiraciones.                */
 /* ------------------------------------------------------------------------ */
 
 status_t tick_init(tick_t* tick, uint64_t period_ns) {
@@ -203,6 +314,7 @@ status_t tick_init(tick_t* tick, uint64_t period_ns) {
     tick->fd = -1;
     tick->period_ns = period_ns;
 
+#if TUX_PLATFORM_LINUX
     int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
     if (fd < 0) {
         return ERROR_NOTSUP;
@@ -221,6 +333,22 @@ status_t tick_init(tick_t* tick, uint64_t period_ns) {
 
     tick->fd = fd;
     return SUCCESS;
+#else
+    /* Darwin: temporizador periódico kqueue sin armado oneshot. */
+    int kq = kqueue();
+    if (kq < 0) {
+        return ERROR_NOTSUP;
+    }
+    struct kevent ev;
+    EV_SET(&ev, 1u, EVFILT_TIMER, EV_ADD | EV_ENABLE,
+           NOTE_NSECONDS, (int64_t)period_ns, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) {
+        close(kq);
+        return ERROR_IO;
+    }
+    tick->fd = kq;
+    return SUCCESS;
+#endif
 }
 
 int tick_fd(const tick_t* tick) {
@@ -231,12 +359,22 @@ int tick_wait(tick_t* tick) {
     if (!tick || tick->fd < 0) {
         return -1;
     }
+#if TUX_PLATFORM_LINUX
     uint64_t expirations = 0;
     ssize_t n = read(tick->fd, &expirations, sizeof(expirations));
     if (n != (ssize_t)sizeof(expirations)) {
         return -1;
     }
     return (int)expirations;
+#else
+    /* `data` = nº de veces que el timer expiró desde la última lectura. */
+    struct kevent out;
+    int n = kevent(tick->fd, NULL, 0, &out, 1, NULL);
+    if (n <= 0) {
+        return -1;
+    }
+    return (out.data > 0) ? (int)out.data : 1;
+#endif
 }
 
 void tick_destroy(tick_t* tick) {

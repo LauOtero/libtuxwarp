@@ -3,6 +3,7 @@
  */
 #include "resilience.h"
 #include "hwaccel.h"
+#include "mem.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,11 +220,10 @@ int wal_replay(const char* path,
     }
 
     int valid = 0;
-    uint8_t* payload = (uint8_t*)malloc(WAL_REC_MAX);
-    if (!payload) {
-        close(fd);
-        return 0;
-    }
+    /* I+D+i: evitar malloc en camino caliente de recuperación.
+     * Usamos buffer thread-local estático (WAL_REC_MAX = 1 MiB).
+     * Para entornos con múltiples hilos concurrentes, cada hilo tiene su buffer. */
+    static _Thread_local uint8_t payload[WAL_REC_MAX];
 
     for (;;) {
         uint8_t hdr[WAL_HDR];
@@ -270,7 +270,6 @@ int wal_replay(const char* path,
         valid++;
     }
 
-    free(payload);
     close(fd);
     return valid;
 }
@@ -368,15 +367,18 @@ status_t golden_load(const char* path, void* out, uint32_t cap, uint32_t* out_le
         return ERROR_INVALID;
     }
 
-    uint8_t* tmpbuf = (uint8_t*)malloc(len ? len : 1);
-    if (!tmpbuf) {
+    /* I+D+i: evitar malloc en camino caliente de carga.
+     * Usamos buffer thread-local estático para el payload temporal.
+     * WAL_REC_MAX (1 MiB) es la cota superior para golden images. */
+    static _Thread_local uint8_t tmpbuf[WAL_REC_MAX];
+    if (len > WAL_REC_MAX) {
         close(fd);
-        return ERROR_MEMORY;
+        return ERROR_INVALID;
     }
 
     ssize_t rd = 0;
     if (len > 0 && read(fd, tmpbuf, len) != (ssize_t)len) {
-        free(tmpbuf);
+        /* No free(tmpbuf): buffer thread-local estático */
         close(fd);
         return ERROR_CORRUPT;
     }
@@ -384,7 +386,7 @@ status_t golden_load(const char* path, void* out, uint32_t cap, uint32_t* out_le
 
     uint8_t trailer[8];
     if (read(fd, trailer, sizeof(trailer)) != (ssize_t)sizeof(trailer)) {
-        free(tmpbuf);
+        /* No free(tmpbuf): buffer thread-local estático */
         close(fd);
         return ERROR_CORRUPT;
     }
@@ -395,20 +397,19 @@ status_t golden_load(const char* path, void* out, uint32_t cap, uint32_t* out_le
     memcpy(&stored_crc, trailer + 4, 4);
 
     if (stored_len != len || (uint32_t)rd != len) {
-        free(tmpbuf);
+        /* No free(tmpbuf): buffer thread-local estático */
         return ERROR_CORRUPT;
     }
 
     uint32_t crc = golden_crc(tmpbuf, len);
     if (crc != stored_crc) {
-        free(tmpbuf);
+        /* No free(tmpbuf): buffer thread-local estático */
         return ERROR_CORRUPT;
     }
 
     if (len > 0) {
         memcpy(out, tmpbuf, len);
     }
-    free(tmpbuf);
 
     if (out_len) {
         *out_len = len;

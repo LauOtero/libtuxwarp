@@ -229,9 +229,9 @@ cmake_args() {
         else
             case "$SBC_ARCH" in
                 aarch64)
-                    if [ -f "$PROJECT_ROOT/cmake/aarch64-linux-gnu.cmake" ] && \
+                    if [ -f "$PROJECT_ROOT/cmake/toolchain/linux_arm64.cmake" ] && \
                        [ -z "$SYSROOT" ] && [ -d /usr/aarch64-linux-gnu ]; then
-                        a+=("-DCMAKE_TOOLCHAIN_FILE=$PROJECT_ROOT/cmake/aarch64-linux-gnu.cmake")
+                        a+=("-DCMAKE_TOOLCHAIN_FILE=$PROJECT_ROOT/cmake/toolchain/linux_arm64.cmake")
                     else
                         a+=("-DCMAKE_SYSTEM_NAME=Linux" "-DCMAKE_SYSTEM_PROCESSOR=aarch64"
                             "-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc")

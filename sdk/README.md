@@ -44,10 +44,6 @@ cc -I sdk/include mi_app.c -L sdk/lib/linux-x86_64 -ltuxwarp -lpthread -lm -ldl
 list(APPEND CMAKE_MODULE_PATH "${SDK_ROOT}/share/cmake")
 include(libtuxwarp)
 target_link_libraries(mi_app PRIVATE libtuxwarp::libtuxwarp)
-
-# Contrato de proveedor dinámico (dlopen), opcional:
-include(TuxRTProvider.cmake)
-tuxrt_require_provider(libtuxwarp SONAME libtuxwarp.so VERSION 0.1.0)
 ```
 
 ## API Stability
@@ -61,7 +57,16 @@ tuxrt_require_provider(libtuxwarp SONAME libtuxwarp.so VERSION 0.1.0)
 
 - Linux x86_64 (Kernel 5.15+)
 - Linux ARM64 (Kernel 5.10+)
+- macOS x86_64 (Intel) y arm64 (Apple Silicon) — acceso Ethernet crudo vía BPF (`/dev/bpf*`)
 - MAX 26.7+ (Mojo runtime optional)
+
+### Acceso de red (capa unificada)
+
+`libtuxwarp` selecciona automáticamente el mecanismo de acceso al kernel más eficiente
+disponible y degrada de forma determinista si no lo está (ver `platform/net_backend.h`):
+
+- **Linux**: DPDK/UIO (opt., vía `dlopen`) → AF_XDP (opt-in) → **AF_PACKET**.
+- **macOS**: **BPF** (`/dev/bpf*`).
 
 ## License
 

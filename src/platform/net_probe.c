@@ -12,6 +12,7 @@
  */
 
 #include "hwaccel.h"
+#include "net_backend.h"   /* capa unificada de acceso al kernel */
 
 #include <string.h>
 #include <stdlib.h>
@@ -26,9 +27,11 @@
 #include <sys/socket.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
-#include <linux/ethtool.h>
-#include <linux/sockios.h>
-#include <linux/net_tstamp.h>
+#if TUX_PLATFORM_LINUX
+    #include <linux/ethtool.h>
+    #include <linux/sockios.h>
+    #include <linux/net_tstamp.h>
+#endif
 
 /* ================================================================== */
 /* Tabla de drivers conocidos y sus capacidades por defecto            */
@@ -152,6 +155,39 @@ static const struct {
 static int net_probe_usb_bus(const char* ifname);
 static net_driver_t net_probe_identify_driver(const char* ifname);
 static bool net_probe_test_txtime_taprio(const char* ifname);
+static void net_probe_fill_backend(const char* ifname, net_caps_t* out);
+
+/* ================================================================== */
+/* Capa 4: selección del backend de acceso al kernel                   */
+/* ================================================================== */
+
+/*
+ * Rellena los campos de backend de `out`. Ejecuta la sonda de la capa
+ * unificada (net_backend.c) y ELIGE el backend más eficiente disponible y
+ * soportado por la plataforma. Es una operación de INICIALIZACIÓN: no
+ * pertenece al camino caliente y no asigna memoria dinámica.
+ */
+static void
+net_probe_fill_backend(const char* ifname, net_caps_t* out) {
+    out->net_backend          = (int)TUX_NET_BACKEND_NONE;
+    out->net_backend_dpdk     = false;
+    out->net_backend_af_xdp   = false;
+    out->net_backend_af_packet= false;
+    out->net_backend_bpf      = false;
+    out->net_kernel_major     = 0u;
+
+    tux_net_backends_t avail;
+    if (tux_net_backend_probe(ifname, &avail) != 0) {
+        return;
+    }
+    out->net_backend_dpdk      = avail.dpdk_uio;
+    out->net_backend_af_xdp    = avail.af_xdp;
+    out->net_backend_af_packet = avail.af_packet;
+    out->net_backend_bpf       = avail.bpf;
+    out->net_kernel_major      = avail.kernel_major;
+    out->net_backend = (int)tux_net_backend_select(&avail,
+                                                   tux_net_backend_supported_mask());
+}
 
 /* ================================================================== */
 /* Capas de detección                                                 */
@@ -203,6 +239,7 @@ net_probe_identify_driver(const char* ifname) {
         return DRIVER_UNKNOWN;
     }
 
+#if TUX_PLATFORM_LINUX
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return DRIVER_UNKNOWN;
@@ -232,6 +269,11 @@ net_probe_identify_driver(const char* ifname) {
     }
 
     return DRIVER_UNKNOWN;
+#else
+    /* Darwin: no existe SIOCETHTOOL ni `struct ethtool_drvinfo`; la
+     * identificación de driver por esta vía no está disponible. */
+    return DRIVER_UNKNOWN;
+#endif
 }
 
 /*=== Capa 3: Prueba empírica de SO_TXTIME y TAPRIO =================*/
@@ -249,6 +291,7 @@ net_probe_test_txtime_taprio(const char* ifname) {
         return false;
     }
 
+#if TUX_PLATFORM_LINUX
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return false;
@@ -267,6 +310,10 @@ net_probe_test_txtime_taprio(const char* ifname) {
     close(fd);
     return true; /* Placeholder: en una implementación completa, se mediría
                     el comportamiento real y se compararía contra un referencia. */
+#else
+    /* Darwin: la opción SO_TXTIME (pacing/Qdisc de Ethernet) no existe. */
+    return false;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -311,6 +358,7 @@ net_probe(const char* ifname, net_caps_t* out) {
         out->phc_clock_id = 0;
         out->has_ptp_multicast = false;
         out->max_mtu = 0;
+        net_probe_fill_backend(ifname, out);
         return -2;
     }
     if (result == -1) {
@@ -377,6 +425,9 @@ net_probe(const char* ifname, net_caps_t* out) {
     /* max_mtu: valor por defecto 1500 (Ethernet estándar); drivers con Jumbo
      * Frames pueden tener valores mayores. */
     out->max_mtu = 1500;
+
+    /* --- Capa 4: selección del backend de acceso al kernel --- */
+    net_probe_fill_backend(ifname, out);
 
     return 0;
 }

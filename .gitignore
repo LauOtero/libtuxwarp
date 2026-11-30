@@ -13,22 +13,52 @@ CTestTestfile.cmake
 Testing/
 install_manifest.txt
 *.cmake.stamp
+compile_commands.json
 
-# Compiled objects and binaries
+# Compiled objects, binaries and libraries
 *.o
 *.obj
+*.lo
+*.la
+.libs/
 *.a
 *.so
 *.so.*
 *.dylib
 *.dll
 *.exe
+*.dSYM/
 bench
 test
+
+# Mojo artifacts
+*.mojopkg
+.modular/
 
 # Test / benchmark output
 test_results/
 *.log
+
+# Coverage
+*.gcda
+*.gcno
+*.gcov
+
+# Core dumps
+core
+core.*
+*.core
+
+# Python / pixi environment
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 
 # Editor and IDE files
 .vscode/
@@ -42,5 +72,13 @@ Thumbs.db
 
 
 docs/no/
-# TuxedoRT-Mojo libtuxwarp (symbolic link)
-/mnt/netac/MI_MUNDO/PROYECTOS/KLIPPER/PROYECTOS/TuxedoRT-Mojo/libtuxrt_core/libtuxwarp
+
+.cache/
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# Trae MCP cache
+.trae/.mcp_cache.json
+
+docs/no

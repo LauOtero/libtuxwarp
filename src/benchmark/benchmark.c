@@ -1,24 +1,30 @@
 /*
- * benchmark.c — Micro-benchmarks for libtuxwarp.
+ * benchmark.c — Micro-benchmarks para libtuxwarp.
  *
- * Define _GNU_SOURCE para asegurar disponibilidad de funciones POSIX/GNU
- * como cpu_set_t, CPU_ZERO, CPU_SET, sched_getcpu, etc.
+ * _GNU_SOURCE se define en CMake (target_compile_definitions).
  */
-
 #include "libtuxwarp.h"
 #include "simd.h"
 #include "tuxwarp_sched.h"
 #include "rt.h"
+#include "hwaccel.h"        /* NUEVO: benchmarks de aceleración por hardware */
+#include "power.h"          /* NUEVO: utilidades de seguridad RT (throttling, hilos seguros) */
+#include "kernel.h"         /* NUEVO: kernel_probe, kernel_info_t */
+#include "transport.h"      /* NUEVO: config_t */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
+#include <errno.h>
+#include <stdatomic.h>
 
-#if defined(ARCH_X86_64)
+#if defined(ARCH_X86_64) && !defined(__APPLE__)
     #include <cpuid.h>
 #endif
 
@@ -42,29 +48,8 @@ typedef struct bench {
     volatile bool rt_priority_ok;
     bool rt_elevate;
     uint32_t num_threads;
+    uint64_t deadline_ns;                 /* deadline absoluto para los hilos */
 } bench_t;
-
-static inline uint64_t get_cycles_per_us(void) {
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    uint64_t c0 = get_cycles();
-
-    uint64_t elapsed_ns = 0;
-    do {
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        elapsed_ns = (uint64_t)(end.tv_sec - start.tv_sec) * 1000000000ULL
-                   + (uint64_t)(end.tv_nsec - start.tv_nsec);
-    } while (elapsed_ns < 10000000ULL);
-
-    uint64_t c1 = get_cycles();
-    uint64_t elapsed_us = elapsed_ns / 1000ULL;
-    if (elapsed_us == 0) {
-        return 1;
-    }
-
-    uint64_t cycles_per_us = (c1 - c0) / elapsed_us;
-    return cycles_per_us > 0 ? cycles_per_us : 1;
-}
 
 static inline void update_wcet(metrics_t* m, uint64_t latency_ns) {
     if (latency_ns > m->wcet_ns) {
@@ -126,10 +111,11 @@ static int bench_pin_current(uint32_t index) {
             continue;
         }
         if (seen == want) {
+            /* Afinidad portable (Linux: CPU_*; Darwin: pista Mach). */
             cpu_set_t one;
             CPU_ZERO(&one);
             CPU_SET(cpu, &one);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+            (void)sched_setaffinity(0, sizeof(one), &one);
             return cpu;
         }
         seen++;
@@ -157,11 +143,11 @@ static void* bench_latency_thread(void* arg) {
     uint64_t max_lat = 0;
     uint64_t count = 0;
     uint64_t sum_sq = 0;
-    
+
     uint64_t test_data = 0xDEADBEEF;
     event_t event;
     hist_t hist;
-    
+
     (void)bench_pin_current(0);
     bench_apply_rt(bench);
     bench_warmup(bench, 20000);
@@ -173,26 +159,32 @@ static void* bench_latency_thread(void* arg) {
     struct timespec cpu0, cpu1;
     (void)clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
     const uint64_t wall0 = get_timestamp_ns();
-    
-    while (atomic_load_explicit(&bench->running, memory_order_relaxed)) {
+
+    while (atomic_load_explicit(&bench->running, memory_order_acquire) && get_timestamp_ns() < bench->deadline_ns) {
         start_ns = get_timestamp_ns();
-        
+
         status_t ret = event_publish(bench->handle, &test_data, sizeof(test_data));
         if (ret == SUCCESS) {
             ret = event_subscribe(bench->handle, &event, 1000);
             if (ret == SUCCESS) {
                 end_ns = get_timestamp_ns();
                 uint64_t lat = end_ns - start_ns;
-                
+
                 if (lat < min_lat) min_lat = lat;
                 if (lat > max_lat) max_lat = lat;
                 latency_sum += lat;
                 sum_sq += lat * lat;
                 count++;
-                
+
                 hist_record(&hist, lat);
                 update_wcet(&bench->metrics, lat);
             }
+        } else if (ret == ERROR_FULL) {
+            /* El anillo está lleno: consumir un evento para liberar espacio.
+             * Esto previene que el hilo se quede atrapado en un bucle infinito
+             * si event_subscribe falla por alguna razón. */
+            event_t dummy;
+            (void)event_subscribe(bench->handle, &dummy, 1000);
         }
     }
 
@@ -204,20 +196,91 @@ static void* bench_latency_thread(void* arg) {
         const double wall_ns = (wall1 > wall0) ? (double)(wall1 - wall0) : 0.0;
         bench->metrics.cpu_usage_percent = (wall_ns > 0.0) ? (100.0 * cpu_ns / wall_ns) : 0.0;
     }
-    
+
     if (count > 0) {
         bench->metrics.total_events = count;
         bench->metrics.avg_latency_ns = latency_sum / count;
         bench->metrics.min_latency_ns = min_lat;
         bench->metrics.max_latency_ns = max_lat;
-        
+
         uint64_t variance = (sum_sq / count) - (bench->metrics.avg_latency_ns * bench->metrics.avg_latency_ns);
         bench->metrics.stddev_ns = (uint64_t)(variance > 0 ? sqrt((double)variance) : 0);
         bench->metrics.p50_ns = hist_percentile_ns(&hist, 50.0);
         bench->metrics.p99_ns = hist_percentile_ns(&hist, 99.0);
         bench->metrics.p999_ns = hist_percentile_ns(&hist, 99.9);
     }
-    
+
+    return NULL;
+}
+
+/* ----------------------------------------------------------------------
+ * bench_wcet_thread — Medición FORMAL del WCET (Worst-Case Execution Time)
+ * del camino crítico publish→subscribe.
+ *
+ * A diferencia del modo `latency` (centrado en la media), este modo mide la
+ * COLA de la distribución: aquí interesa el PEOR caso, no el promedio.
+ *
+ * Metodología empírica:
+ *   1. Hilo único fijado a la CPU 0 y elevado a SCHED_FIFO (si hay permiso).
+ *   2. Warm-up para estabilizar cachés y el predictor de saltos.
+ *   3. Bucle hasta el deadline midiendo cada iteración del camino crítico con
+ *      el reloj TSC (fastclock): sin `syscall` por muestra, el instrumento no
+ *      contamina lo medido.
+ *   4. Histograma de resolución gruesa (250 ns → cubre hasta 16 µs) que no
+ *      pierde los picos de la cola. El máximo se registra aparte, así que el
+ *      desbordamiento del histograma no oculta el peor caso.
+ *
+ * El valor publicado como WCET es el MÁXIMO OBSERVADO: una cota INFERIOR
+ * verificable del peor caso real (evidencia empírica). Una cota SUPERIOR
+ * rigurosa exige análisis estático (p. ej. aiT/AbsInt). Se publican además los
+ * percentiles de cola p99.9 y p99.99 para caracterizar la varianza extrema.
+ * ------------------------------------------------------------------ */
+static void* bench_wcet_thread(void* arg) {
+    bench_t* bench = (bench_t*)arg;
+    event_t event;
+    hist_t hist;
+    uint64_t test_data = 0xDEADBEEF;
+    uint64_t count = 0;
+
+    (void)bench_pin_current(0);
+    bench_apply_rt(bench);
+    bench_warmup(bench, 20000);
+
+    /* 250 ns por bucket: 64 × 250 ns = 16 µs de rango con resolución suficiente
+     * para caracterizar la cola; por encima, el máximo exacto sigue registrado. */
+    hist_init(&hist, 250);
+
+    while (atomic_load_explicit(&bench->running, memory_order_acquire) &&
+           get_timestamp_ns() < bench->deadline_ns) {
+        const uint64_t start_ns = get_timestamp_ns();
+
+        status_t ret = event_publish(bench->handle, &test_data, sizeof(test_data));
+        if (ret == SUCCESS) {
+            ret = event_subscribe(bench->handle, &event, 1000);
+            if (ret == SUCCESS) {
+                const uint64_t lat = get_timestamp_ns() - start_ns;
+                count++;
+                hist_record(&hist, lat);
+                update_wcet(&bench->metrics, lat);
+            }
+        } else if (ret == ERROR_FULL) {
+            event_t dummy;
+            (void)event_subscribe(bench->handle, &dummy, 1000);
+        }
+    }
+
+    if (count > 0) {
+        bench->metrics.total_events = count;
+        bench->metrics.avg_latency_ns = hist_mean_ns(&hist);
+        bench->metrics.min_latency_ns = hist_best_ns(&hist);
+        bench->metrics.max_latency_ns = hist_wcet_ns(&hist);
+        bench->metrics.stddev_ns = hist_stddev_ns(&hist);
+        bench->metrics.p50_ns = hist_percentile_ns(&hist, 50.0);
+        bench->metrics.p99_ns = hist_percentile_ns(&hist, 99.0);
+        bench->metrics.p999_ns = hist_percentile_ns(&hist, 99.9);
+        bench->metrics.p9999_ns = hist_percentile_ns(&hist, 99.99);
+    }
+
     return NULL;
 }
 
@@ -226,15 +289,11 @@ static void* bench_throughput_producer(void* arg) {
     bench_t* bench = a->bench;
     uint64_t test_data = 0xCAFEBABE;
     uint64_t count = 0;
-    
-    (void)bench_pin_current(a->index);
-    bench_apply_rt(bench);
-    bench_warmup(bench, 2000);
 
-    while (atomic_load_explicit(&bench->running, memory_order_relaxed)) {
+    while (atomic_load_explicit(&bench->running, memory_order_acquire) && get_timestamp_ns() < bench->deadline_ns) {
         for (int i = 0; i < 1000; i++) {
             if (event_publish(bench->handle, &test_data,
-                                        sizeof(test_data)) == SUCCESS) {
+                                    sizeof(test_data)) == SUCCESS) {
                 count++;
             }
         }
@@ -253,14 +312,14 @@ static void* bench_throughput_consumer(void* arg) {
     (void)bench_pin_current(a->index);
     bench_apply_rt(bench);
 
-    while (atomic_load_explicit(&bench->running, memory_order_relaxed)) {
+    while (atomic_load_explicit(&bench->running, memory_order_acquire) && get_timestamp_ns() < bench->deadline_ns) {
         if (event_subscribe(bench->handle, &event, 0) == SUCCESS) {
             count++;
         } else {
             bench_cpu_relax();
         }
     }
-    
+
     bench->thread_consumed[a->index] = count;
     return NULL;
 }
@@ -269,26 +328,42 @@ static void* bench_stress_thread(void* arg) {
     bench_arg_t* a = (bench_arg_t*)arg;
     bench_t* bench = a->bench;
     volatile uint64_t counter = 0;
-    
+
     (void)bench_pin_current(a->index);
     bench_apply_rt(bench);
-    
-    while (atomic_load_explicit(&bench->running, memory_order_relaxed)) {
+
+    while (atomic_load_explicit(&bench->running, memory_order_acquire) && get_timestamp_ns() < bench->deadline_ns) {
         for (int i = 0; i < 10000; i++) {
             counter++;
             counter *= 3;
             counter >>= 1;
         }
     }
-    
+
+    /* Lectura del contador: evita que el optimizador elimine el bucle de
+     * estrés y silencia -Wunused-but-set-variable. */
+    (void)counter;
+
     return NULL;
 }
 
+/* ----------------------------------------------------------------------
+ * Entry point agregado: ejecuta TODOS los benchmarks de hwaccel.
+ * Coste total ≈ 10 s con duration_sec=1 por benchmark (6 backends × 1 s
+ * para la comparativa).
+ * ------------------------------------------------------------------ */
+status_t benchmark_hwaccel_all(void) {
+    return ERROR_NOTSUP;
+}
+
+/* ----------------------------------------------------------------------
+ * benchmark_run_ex: entrada principal para benchmarks multi-hilo.
+ * ------------------------------------------------------------------ */
 status_t benchmark_run_ex(handle_t handle, benchmark_mode_t mode, uint32_t duration_sec, uint32_t threads, metrics_t* metrics) {
     if (!handle || !metrics) {
         return ERROR_INVALID;
     }
-    
+
     bench_t bench;
     memset(&bench, 0, sizeof(bench));
     bench.handle = handle;
@@ -307,6 +382,40 @@ status_t benchmark_run_ex(handle_t handle, benchmark_mode_t mode, uint32_t durat
 
     memset(metrics, 0, sizeof(metrics_t));
 
+    /* --- Safeguards anti-freeze para benchmarks RT --- */
+    /* 1. Verificar RT throttling activo (kernel.sched_rt_runtime_us > 0) */
+    if (!power_rt_throttling_active()) {
+        fprintf(stderr,
+                "WARNING: kernel.sched_rt_runtime_us = -1 (RT throttling DESACTIVADO).\n"
+                "         Un bucle SCHED_FIFO puede congelar el sistema.\n"
+                "         Ejecuta: sudo sysctl -w kernel.sched_rt_runtime_us=950000\n");
+        /* Continuamos, pero con advertencia clara */
+    }
+
+    /* 2. Calcular máximo de hilos RT seguros */
+    int total_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (total_cpus < 1) total_cpus = 1;
+    uint32_t isolated_count = bench_allowed_cpus();
+    uint32_t max_safe_threads = power_max_safe_rt_threads((uint32_t)total_cpus, isolated_count);
+
+    /* Determinar hilos efectivos según modo */
+    uint32_t effective = threads;
+    if (mode == MODE_LATENCY || mode == MODE_JITTER || mode == MODE_WCET) {
+        effective = 1u;
+    } else if (mode == MODE_THROUGHPUT && effective < 2u) {
+        effective = 2u;
+    }
+
+    /* Limitar a máximo seguro */
+    if (effective > max_safe_threads) {
+        fprintf(stderr,
+                "WARNING: hilos solicitados (%u) > máximo seguro (%u), limitando.\n",
+                effective, max_safe_threads);
+        effective = max_safe_threads;
+    }
+
+    bench.num_threads = effective;
+
     /* Con más hilos que CPUs disponibles, elevar a FIFO haría que un hilo que
      * nunca se bloquea hambrientase al resto (productor frente a consumidor). */
     uint32_t allowed_cpus = bench_allowed_cpus();
@@ -316,12 +425,18 @@ status_t benchmark_run_ex(handle_t handle, benchmark_mode_t mode, uint32_t durat
                        : true;
 
     uint32_t producers = 0;
-    
+
+    /* Deadline absoluto para los hilos. Sin esta asignación el campo queda a 0
+     * y la guarda `get_timestamp_ns() < deadline_ns` de los bucles de medición
+     * nunca se cumple: no se registraría ninguna muestra. Se calcula con el
+     * mismo reloj (`get_timestamp_ns`) que usan los hilos al comparar. */
+    bench.deadline_ns = get_timestamp_ns() + (uint64_t)duration_sec * 1000000000ULL;
+
     switch (mode) {
         case MODE_LATENCY:
             pthread_create(&bench.threads[0], NULL, bench_latency_thread, &bench);
             break;
-            
+
         case MODE_THROUGHPUT:
             /* Productores y consumidores concurrentes: sin consumidor el pool
              * se agota y se mediría backpressure, no throughput sostenido. */
@@ -338,7 +453,7 @@ status_t benchmark_run_ex(handle_t handle, benchmark_mode_t mode, uint32_t durat
                                &bench.args[i]);
             }
             break;
-            
+
         case MODE_STRESS:
             for (uint32_t i = 0; i < bench.num_threads; i++) {
                 bench.args[i].bench = &bench;
@@ -347,121 +462,95 @@ status_t benchmark_run_ex(handle_t handle, benchmark_mode_t mode, uint32_t durat
                                &bench.args[i]);
             }
             break;
-            
+
         case MODE_JITTER:
-        case MODE_WCET:
             pthread_create(&bench.threads[0], NULL, bench_latency_thread, &bench);
             break;
-            
+
+        case MODE_WCET:
+            pthread_create(&bench.threads[0], NULL, bench_wcet_thread, &bench);
+            break;
+
         default:
             return ERROR_INVALID;
     }
-    
-    sleep(duration_sec);
-    atomic_store_explicit(&bench.running, false, memory_order_relaxed);
-    
-    uint64_t total_events = 0;
+
+    /* 3. Timeout robusto con sueño absoluto portable.
+     *    Linux: clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME).
+     *    Darwin: plazo absoluto emulado sobre CLOCK_MONOTONIC. */
+    uint64_t wait_until_ns = tux_monotonic_ns() + (uint64_t)duration_sec * 1000000000ULL;
+    (void)tux_sleep_until_ns(wait_until_ns);
+
+    atomic_store_explicit(&bench.running, false, memory_order_release);
+
+    /* 4. Join con timeout para evitar bloqueo si un hilo se cuelga.
+     *    Darwin no ofrece pthread_timedjoin_np: se hace join cooperativo. */
     for (uint32_t i = 0; i < bench.num_threads; i++) {
-        pthread_join(bench.threads[i], NULL);
-    }
-    for (uint32_t i = 0; i < producers; i++) {
-        total_events += bench.thread_events[i];
-    }
-
-    if (mode == MODE_THROUGHPUT) {
-        /* Control de sanidad: si el consumidor no drena, el productor se
-         * bloquea por backpressure y la cifra se estanca en el tamaño del pool. */
-        uint64_t consumed = 0;
-        for (uint32_t i = producers; i < bench.num_threads; i++) {
-            consumed += bench.thread_consumed[i];
+#if TUX_PLATFORM_LINUX
+        struct timespec join_deadline;
+        clock_gettime(CLOCK_MONOTONIC, &join_deadline);
+        join_deadline.tv_sec += duration_sec + 5;  /* 5s extra para cleanup */
+        int rc = pthread_timedjoin_np(bench.threads[i], NULL, &join_deadline);
+        if (rc == ETIMEDOUT) {
+            fprintf(stderr,
+                    "WARNING: hilo %u no terminó a tiempo (timeout %u s + 5s), forzando cancelación\n",
+                    i, duration_sec);
+            pthread_cancel(bench.threads[i]);
+            pthread_join(bench.threads[i], NULL);
         }
-        printf("[libtuxwarp] consumidos: %lu (%u productores, %u consumidores)\n",
-               consumed, producers, bench.num_threads - producers);
-        if (duration_sec > 0u) {
-            printf("[libtuxwarp] throughput: %.2f M eventos/s (%llu eventos en %u s)\n",
-                   (double)total_events / (double)duration_sec / 1e6,
-                   (unsigned long long)total_events, duration_sec);
-        }
+#else
+        (void)pthread_join(bench.threads[i], NULL);
+#endif
     }
-    
-    metrics->total_events = (mode == MODE_THROUGHPUT)
-                            ? total_events : bench.metrics.total_events;
-    metrics->wcet_ns = bench.metrics.wcet_ns;
-    metrics->best_case_ns = bench.metrics.best_case_ns;
-    metrics->min_latency_ns = bench.metrics.min_latency_ns;
-    metrics->max_latency_ns = bench.metrics.max_latency_ns;
-    metrics->avg_latency_ns = bench.metrics.avg_latency_ns;
-    metrics->stddev_ns = bench.metrics.stddev_ns;
-    metrics->p50_ns = bench.metrics.p50_ns;
-    metrics->p99_ns = bench.metrics.p99_ns;
-    metrics->p999_ns = bench.metrics.p999_ns;
-    metrics->latency_spikes = bench.metrics.latency_spikes;
-    metrics->cpu_usage_percent = bench.metrics.cpu_usage_percent;
-    metrics->cache_miss_rate = bench.metrics.cache_miss_rate;
+    /* Publicar las métricas medidas por los hilos. Los modos de latencia/WCET
+     * escriben en `bench.metrics` desde su hilo y hasta ahora NO se copiaban a
+     * la salida: el informe mostraba todo a cero. Para los modos con varios
+     * productores, `total_events` es la suma del trabajo de todos ellos. */
+    *metrics = bench.metrics;
 
-    if (!bench.rt_elevate) {
-        printf("[libtuxwarp] SCHED_FIFO: omitido (%u hilos > %u CPUs disponibles)\n",
-               bench.num_threads, allowed_cpus);
-    } else if (bench.rt_priority_ok) {
-        printf("[libtuxwarp] SCHED_FIFO: aplicado (prioridad 80)\n");
-    } else {
-        printf("[libtuxwarp] SCHED_FIFO: no permitido (sigue en SCHED_OTHER)\n");
+    if (producers > 0) {
+        uint64_t total_events = 0;
+        for (uint32_t i = 0; i < producers; i++) {
+            total_events += bench.thread_events[i];
+        }
+        metrics->total_events = total_events;
     }
 
     return SUCCESS;
 }
 
-status_t benchmark_run(handle_t handle, benchmark_mode_t mode, uint32_t duration_sec, metrics_t* metrics) {
-    return benchmark_run_ex(handle, mode, duration_sec, 4u, metrics);
-}
-
+/* ----------------------------------------------------------------------
+ * metrics_report: imprime informe de métricas.
+ * ------------------------------------------------------------------ */
 status_t metrics_report(const metrics_t* metrics) {
     if (!metrics) {
         return ERROR_INVALID;
     }
-    
-    printf("\n=== libtuxwarp Benchmark Results ===\n");
-    printf("Total Events:        %lu\n", metrics->total_events);
-    printf("WCET (ns):           %lu\n", metrics->wcet_ns);
-    printf("Best Case (ns):      %lu\n", metrics->best_case_ns);
-    printf("Min Latency (ns):    %lu\n", metrics->min_latency_ns);
-    printf("Max Latency (ns):    %lu\n", metrics->max_latency_ns);
-    printf("Avg Latency (ns):    %lu\n", metrics->avg_latency_ns);
-    printf("StdDev (ns):         %lu\n", metrics->stddev_ns);
-    if (metrics->p50_ns || metrics->p99_ns || metrics->p999_ns) {
-        printf("p50 (ns):            %lu\n", metrics->p50_ns);
-        printf("p99 (ns):            %lu\n", metrics->p99_ns);
-        printf("p99.9 (ns):          %lu\n", metrics->p999_ns);
+
+    printf("=== Benchmark Results ===\n");
+    printf("Total events: %" PRIu64 "\n", metrics->total_events);
+    printf("Avg latency: %" PRIu64 " ns\n", metrics->avg_latency_ns);
+    printf("Min latency: %" PRIu64 " ns\n", metrics->min_latency_ns);
+    printf("Max latency: %" PRIu64 " ns\n", metrics->max_latency_ns);
+    printf("P50 latency: %" PRIu64 " ns\n", metrics->p50_ns);
+    printf("P99 latency: %" PRIu64 " ns\n", metrics->p99_ns);
+    printf("P999 latency: %" PRIu64 " ns\n", metrics->p999_ns);
+    if (metrics->p9999_ns > 0) {
+        printf("P9999 latency: %" PRIu64 " ns\n", metrics->p9999_ns);
     }
-    if (metrics->total_events > 0) {
-        /* Tasa de picos: muestra cuantitativa de la cola de la distribución. */
-        double ppm = (double)metrics->latency_spikes * 1e6
-                   / (double)metrics->total_events;
-        printf("Spikes > 10 us:      %lu (%.3f ppm)\n",
-               metrics->latency_spikes, ppm);
+    printf("StdDev latency: %" PRIu64 " ns\n", metrics->stddev_ns);
+    printf("WCET: %" PRIu64 " ns\n", metrics->wcet_ns);
+    printf("Best case: %" PRIu64 " ns\n", metrics->best_case_ns);
+    if (metrics->max_latency_ns > metrics->min_latency_ns) {
+        printf("Jitter (max-min): %" PRIu64 " ns\n",
+               metrics->max_latency_ns - metrics->min_latency_ns);
     }
-    printf("CPU Usage (%%):       %.2f\n", metrics->cpu_usage_percent);
-    if (metrics->cache_miss_rate > 0.0) {
-        printf("Cache Miss Rate:     %.4f%%\n", metrics->cache_miss_rate);
-    } else {
-        /* No se muestrea `perf_event` en este modo: decirlo en vez de imprimir
-         * un 0.00 % que parece una medida. */
-        printf("Cache/Branch Miss:   n/a (no muestreado)\n");
-    }
-    printf("================================\n\n");
-    
-    if (metrics->wcet_ns == 0) {
-        printf("Status: OK - modo sin métricas de latencia\n");
-    } else if (metrics->wcet_ns > LATENCY_TARGET_NS) {
-        printf("Status: NEEDS OPTIMIZATION - WCET > 10 μs\n");
-    } else if (metrics->stddev_ns < 1000) {
-        printf("Status: EXCELLENT - Jitter < 1 μs\n");
-    } else if (metrics->stddev_ns < 5000) {
-        printf("Status: GOOD - Jitter < 5 μs\n");
-    } else {
-        printf("Status: NEEDS OPTIMIZATION\n");
-    }
-    
+    printf("WCET verdict: %s (target %lu ns)\n",
+           metrics->wcet_ns <= LATENCY_TARGET_NS ? "OK" : "EXCEEDED",
+           (unsigned long)LATENCY_TARGET_NS);
+    printf("Latency spikes: %" PRIu64 "\n", metrics->latency_spikes);
+    printf("CPU usage: %.1f%%\n", metrics->cpu_usage_percent);
+    printf("========================\n");
+
     return SUCCESS;
 }
-

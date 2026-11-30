@@ -11,6 +11,7 @@
  * trama normal lleva `FlowCount = 1` y carga útil opaca.
  */
 #include "et_internal.h"
+#include "simd.h"   /* simd_memcpy: copia con dispatch runtime */
 
 #include <string.h>
 
@@ -54,7 +55,7 @@ status_t et_flowagg_build(const et_flow_entry_t* entries,
         put_le16(out + off + 1u, entries[i].len);
         off += ET_AGG_ENTRY_HEADER;
         if (entries[i].len > 0u) {
-            memcpy(out + off, entries[i].data, entries[i].len);
+            simd_memcpy(out + off, entries[i].data, (size_t)entries[i].len);
             off += entries[i].len;
         }
     }

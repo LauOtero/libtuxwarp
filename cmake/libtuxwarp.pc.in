@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libtuxwarp
+Description: Proveedor de red determinista (EtherCAT + EtherTux) del ecosistema TuxedoRT (@TUXWARP_PKG_ARCH@)
+URL: https://github.com/TuxedoRT
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -ltuxwarp
+Libs.private: -lpthread -lm -ldl
+Cflags: -I${includedir}

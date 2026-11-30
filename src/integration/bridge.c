@@ -1,10 +1,9 @@
 /*
  * bridge.c — Puente de eventos libtuxwarp → sink externo.
  *
- * Genérico y desacoplado: libtuxwarp no conoce ni enlaza a libtuxrt_core. El
- * consumidor (p. ej. libtuxrt_core) conecta aquí el sink de su elección. La
- * dependencia del ecosistema es UNIDIRECCIONAL y se declara con el contrato
- * TuxRT Provider ABI (símbolo `tuxrt_provider_descriptor`, ver tuxrt_provider.h).
+ * Genérico y desacoplado: libtuxwarp no conoce ni enlaza a ninguna librería
+ * core. El consumidor conecta aquí el sink de su elección; el único contrato
+ * es el puntero a función `event_sink_fn`.
  */
 #include "tuxrt.h"
 
@@ -84,9 +83,8 @@ const counters_t* bridge_counters(const bridge_t* bridge) {
     return bridge ? &bridge->counters : NULL;
 }
 
-const char* tuxrt_namespace_info(void) {
+const char* tuxwarp_namespace_info(void) {
     return "libtuxwarp " VERSION_STRING
-           " (ABI 0x000100, prefijo *) "
-           "coexiste con libtuxrt_core (prefijo tuxrt_*) sin colisión de símbolos";
+           " (ABI 0x000100, prefijo tuxwarp_) - API C11 autocontenida";
 }
 

@@ -1,0 +1,14 @@
+{
+  "disabledSkills": [
+    "mojo-max-import-model",
+    "mojo-max-eval-model",
+    "mojo-max-profile-model",
+    "mojo-max-runtime-tuning",
+    "mojo-max-serve-model",
+    "mojo-max-benchmark-model",
+    "mojo-max-debug-model",
+    "mojo-max-migrate-v2-to-v3",
+    "mojo-python-to-mojo-class-conversion",
+    "mojo-python-to-mojo-migration"
+  ]
+}

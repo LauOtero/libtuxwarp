@@ -35,6 +35,10 @@
 #include "kernel.h"
 #include "tuxwarp_sched.h"
 #include "hwaccel.h"
+#include "irq.h"
+#include "power.h"
+#include "fastclock.h"
+#include "tux_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,16 +48,37 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/timerfd.h>
-#include <sys/eventfd.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
-#include <linux/futex.h>
-#include <sys/syscall.h>
+#if TUX_PLATFORM_LINUX
+    #include <sys/timerfd.h>
+    #include <sys/eventfd.h>
+    #include <linux/futex.h>
+    #include <sys/syscall.h>
+#endif
 
 #if defined(__x86_64__)
     #include <immintrin.h>
+#endif
+
+/* Relajación de CPU en espera activa (*spin*). Instrucción de pista según la
+ * arquitectura; en su ausencia se usa una barrera de compilación (coste
+ * despreciable, sin ramas). Portabilidad garantizada sin cambiar el
+ * comportamiento observado (todas las rutas siguen siendo bit-exactas):
+ *   - x86_64 : `pause` reduce la presión energética y cede el pipeline SMT.
+ *   - AArch64: `yield` cede el slot a otro *hardware thread*.
+ *   - RISC-V : `__builtin_riscv_pause()` (Zihintpause; pista, no-op en núcleos
+ *              que no la implementan). No se emite el opcode `pause` directo
+ *              para no exigir `-march=...zihintpause` en el build portable. */
+#if defined(__x86_64__)
+    #define CORE_CPU_RELAX() __asm__ __volatile__("pause" : : : "memory")
+#elif defined(__aarch64__)
+    #define CORE_CPU_RELAX() __asm__ __volatile__("yield" : : : "memory")
+#elif defined(__riscv)
+    #define CORE_CPU_RELAX() __builtin_riscv_pause()
+#else
+    #define CORE_CPU_RELAX() __asm__ __volatile__("" : : : "memory")
 #endif
 
 #define DEFAULT_EVENT_POOL_SIZE 65536
@@ -71,15 +96,6 @@ typedef struct worker_arg {
     int cpu;
 } worker_arg_t;
 
-/* Asignación alineada portátil (memalign no está declarada en <stdlib.h>). */
-static void* portable_aligned_alloc(size_t align, size_t size) {
-    void* p = NULL;
-    if (posix_memalign(&p, align, size) != 0) {
-        return NULL;
-    }
-    return p;
-}
-
 typedef struct core {
     config_t config;
 
@@ -91,6 +107,11 @@ typedef struct core {
     /* --- Eventcount (B-1): secuencia monótona + waiters --- */
     _Alignas(64) _Atomic uint32_t event_seq;
     _Atomic uint32_t              waiters;
+
+    /* --- Configuración de eventcount para cargas cíclicas (TDMA) --- */
+    uint64_t            cycle_period_ns;      /* período del ciclo (ej: 1ms TDMA) */
+    uint64_t            spin_guard_ns;        /* ventana de guarda antes del evento (ej: 15µs) */
+    uint64_t            next_cycle_deadline;  /* próximo deadline absoluto */
 
     /* --- Camino MPMC opcional: pool + cola acotada (PF-3) --- */
     bounded_queue_t     bounded;
@@ -106,6 +127,9 @@ typedef struct core {
 
     /* --- Contador monótono de eventos (B-9) --- */
     _Atomic uint64_t              seq_counter;
+
+    /* --- Bloqueo de C-states via /dev/cpu_dma_latency --- */
+    power_dma_latency_handle_t    dma_latency_handle;
 
     isolation_t         isolation;
     kernel_info_t       kernel;
@@ -135,9 +159,11 @@ static inline uint64_t read_cycle_counter(void) {
 }
 
 /* Reloj monotónico en ns. En x86_64/ARM pasa por el reloj rápido de la HAL
- * (TSC/CNTVCT calibrado) cuando la plataforma lo permite. */
+ * (TSC/CNTVCT calibrado) cuando la plataforma lo permite; si no, cae a
+ * CLOCK_MONOTONIC. Una sola carga atómica + lectura de contador + multiplicación
+ * de punto fijo (~10-15 ns en x86-64), sin syscalls en el camino caliente. */
 uint64_t get_timestamp_ns(void) {
-    return tx_timestamp_ns();
+    return fastclock_now_ns();
 }
 
 /* CPU actual cacheada por hilo: `sched_getcpu` deja de estar en el camino. */
@@ -153,21 +179,97 @@ static inline uint32_t current_cpu(void) {
 }
 
 /* ------------------------------------------------------------------------ */
-/* Wait/wake: eventcount sobre futex privado                                */
+/* Wait/wake: eventcount sobre futex privado (optimizado)                   */
 /* ------------------------------------------------------------------------ */
+/*
+ * I+D+i: fase de spinning acotado antes de syscall.
+ *   - Reduce latencia de cola vacía → evento (evita syscall para waits < 1µs)
+ *   - Back-off exponencial con pause/yield para no quemar CPU
+ *   - Timeout absoluto convertido a relativo en cada iteración (preciso)
+ */
+
+/* Número máximo de iteraciones de spin antes de ir a futex (aprox 1-2 µs en x86). */
+#define EVENTCOUNT_MAX_SPINS 256
 
 /* Espera con plazo RELATIVO (ns). Devuelve 0 si despertó, ETIMEDOUT si venció. */
 static int futex_wait(_Atomic uint32_t* futex, uint32_t expected, uint64_t timeout_ns) {
+#if TUX_PLATFORM_LINUX
     struct timespec ts;
     ts.tv_sec  = (time_t)(timeout_ns / 1000000000ULL);
     ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
     return (int)syscall(SYS_futex, futex, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
                         expected, &ts, NULL, 0);
+#else
+    /* Darwin/XNU no expone futex. Degradación acotada: se sondea la secuencia
+     * con cesión cooperativa y micro-sueños hasta el plazo. El llamante ya ha
+     * agotado la fase de spin; aquí se evita quemar CPU con sched_yield y
+     * pausas cortas. WCET: timeout_ns (cota dura del bucle). */
+    const uint64_t deadline = tux_monotonic_ns() + timeout_ns;
+    uint32_t spins = 0;
+    for (;;) {
+        if (atomic_load_explicit(futex, memory_order_acquire) != expected) {
+            return 0;
+        }
+        if (tux_monotonic_ns() >= deadline) {
+            return ETIMEDOUT;
+        }
+        if (spins < 64) {
+            sched_yield();          /* cooperación inmediata, sin syscall */
+        } else {
+            /* Pausa corta para no monopolizar la CPU (≈20 µs). */
+            struct timespec ts;
+            ts.tv_sec  = 0;
+            ts.tv_nsec = 20000L;
+            (void)nanosleep(&ts, NULL);
+        }
+        spins++;
+    }
+#endif
 }
 
 /* Despierta hasta `n` waiters (normalmente 1: sin efecto rebaño). */
 static void futex_wake(_Atomic uint32_t* futex, int n) {
+#if TUX_PLATFORM_LINUX
     (void)syscall(SYS_futex, futex, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, n, NULL, NULL, 0);
+#else
+    /* Darwin: el waiter sondea la secuencia; no hay wake explícito. */
+    (void)futex;
+    (void)n;
+#endif
+}
+
+/* Forward declaration */
+static inline bool core_try_pop(core_t* core, event_t* out);
+
+/* Spin-wait acotado antes de futex: devuelve true si hubo evento, false si timeout. */
+static inline bool eventcount_spin(_Atomic uint32_t* seq, uint32_t expected,
+                                   uint64_t deadline_ns) {
+    uint32_t spins = 0;
+    while (spins < EVENTCOUNT_MAX_SPINS) {
+        uint32_t cur = atomic_load_explicit(seq, memory_order_acquire);
+        if (cur != expected) {
+            return true;   /* evento disponible */
+        }
+        /* Back-off exponencial: 1, 2, 4, 8... pista de relajación según ISA */
+        if (spins < 16) {
+            CORE_CPU_RELAX();
+        } else if (spins < 64) {
+            CORE_CPU_RELAX();
+            CORE_CPU_RELAX();
+        }
+        spins++;
+
+        /* Re-check deadline cada 32 spins para no sobrepasar */
+        if ((spins & 31) == 0) {
+            uint64_t now = get_timestamp_ns();
+            if (now >= deadline_ns) {
+                return false;
+            }
+        }
+    }
+    /* Spin agotado: devuelve false para ir a futex_wait */
+    uint64_t now = get_timestamp_ns();
+    return now < deadline_ns;
 }
 
 /* Publica la llegada de un evento: secuencia + despertar solo si hay waiters. */
@@ -175,6 +277,85 @@ static inline void event_signal(core_t* core) {
     atomic_fetch_add_explicit(&core->event_seq, 1u, memory_order_release);
     if (__builtin_expect(atomic_load_explicit(&core->waiters, memory_order_relaxed) != 0u, 1)) {
         futex_wake(&core->event_seq, 1);
+    }
+}
+
+/* Espera con eventcount optimizado (spin + futex + sleep cíclico TDMA).
+ * Devuelve SUCCESS o ERROR_TIMEOUT. */
+static inline status_t event_wait(core_t* core, event_t* event, uint32_t timeout_us) {
+    const uint64_t deadline = get_timestamp_ns() + (uint64_t)timeout_us * 1000u;
+
+    /* Optimización TDMA: si hay período cíclico configurado, calculamos el
+     * próximo deadline del ciclo y dormimos hasta spin_guard_ns antes.
+     * Esto evita pagar la penalización de futex_wait (~20µs) en cada ciclo. */
+    bool tdma_mode = (core->cycle_period_ns > 0);
+
+    for (;;) {
+        const uint32_t seq = atomic_load_explicit(&core->event_seq, memory_order_acquire);
+        if (core_try_pop(core, event)) {
+            return SUCCESS;
+        }
+        if (!atomic_load_explicit(&core->running, memory_order_acquire)) {
+            return ERROR_TIMEOUT;
+        }
+
+        const uint64_t now = get_timestamp_ns();
+        if (now >= deadline) {
+            return ERROR_TIMEOUT;
+        }
+        uint64_t remaining = deadline - now;
+
+        atomic_fetch_add_explicit(&core->waiters, 1u, memory_order_seq_cst);
+        /* Reintento tras registrar waiter: evita ventana seq-check → sleep. */
+        if (core_try_pop(core, event)) {
+            atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
+            return SUCCESS;
+        }
+
+        if (tdma_mode) {
+            /* Inicializar next_cycle_deadline en la primera iteración. */
+            if (core->next_cycle_deadline == 0) {
+                core->next_cycle_deadline = now + core->cycle_period_ns;
+            } else {
+                /* Avanzar al siguiente ciclo si ya pasamos el deadline. */
+                while (core->next_cycle_deadline <= now) {
+                    core->next_cycle_deadline += core->cycle_period_ns;
+                }
+            }
+
+            /* Calcular cuándo despertar: spin_guard_ns antes del deadline cíclico. */
+            uint64_t wake_ns = core->next_cycle_deadline;
+            if (wake_ns > core->spin_guard_ns) {
+                wake_ns -= core->spin_guard_ns;
+            } else {
+                wake_ns = now; /* Ya pasó, hacer spin inmediato */
+            }
+
+            /* Si wake_ns está en el futuro y antes del deadline general, dormir. */
+            if (wake_ns > now && wake_ns < deadline) {
+                atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
+                /* Sueño absoluto portable: Linux usa clock_nanosleep; Darwin
+                 * emula el plazo absoluto sobre CLOCK_MONOTONIC. */
+                (void)tux_sleep_until_ns(wake_ns);
+                atomic_fetch_add_explicit(&core->waiters, 1u, memory_order_seq_cst);
+
+                /* Re-check tras el sleep programado. */
+                if (core_try_pop(core, event)) {
+                    atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
+                    return SUCCESS;
+                }
+            }
+        }
+
+        /* I+D+i: fase de spinning antes del syscall futex */
+        if (!eventcount_spin(&core->event_seq, seq, deadline)) {
+            atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
+            return ERROR_TIMEOUT;
+        }
+
+        /* Syscall futex con timeout restante */
+        (void)futex_wait(&core->event_seq, seq, remaining);
+        atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
     }
 }
 
@@ -217,6 +398,7 @@ static void* worker(void* arg) {
     uint64_t tick_ns = core->config.deadline_period_ns ? core->config.deadline_period_ns
                                                        : DEFAULT_TICK_NS;
 
+#if TUX_PLATFORM_LINUX
     if (core->config.use_timerfd) {
         int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
         if (tfd >= 0) {
@@ -252,18 +434,16 @@ static void* worker(void* arg) {
         }
         /* Si timerfd falla, se continúa con nanosleep. */
     }
+#endif
 
-    /* B-3: nanosleep con plazo absoluto, para no acumular deriva y salir rápido. */
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    /* B-3: sueño con plazo absoluto, para no acumular deriva y salir rápido.
+     * Portable: Linux usa clock_nanosleep(abs); Darwin emula el plazo absoluto.
+     * El hilo revisa `running` en cada tick; sin timerfd la parada se atiende
+     * en el siguiente tick (cota = tick_ns). */
+    uint64_t next_ns = tux_monotonic_ns();
     while (atomic_load_explicit(&core->running, memory_order_acquire)) {
-        next.tv_sec  += (time_t)(tick_ns / 1000000000ULL);
-        next.tv_nsec += (long)(tick_ns % 1000000000ULL);
-        if (next.tv_nsec >= 1000000000L) {
-            next.tv_nsec -= 1000000000L;
-            next.tv_sec  += 1;
-        }
-        (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        next_ns += tick_ns;
+        (void)tux_sleep_until_ns(next_ns);
     }
     return NULL;
 }
@@ -308,6 +488,16 @@ status_t init(handle_t* handle, const config_t* config) {
     core->stop_fd = -1;
     core->use_bounded = core->config.use_bounded_mpmc;
 
+    /* Reloj rápido (TSC/CNTVCT): detección y anclaje únicos en arranque.
+     * Idempotente y thread-safe; si no hay fuente rápida, get_timestamp_ns()
+     * usa CLOCK_MONOTONIC. Nunca se ejecuta en el camino de tiempo real. */
+    (void)fastclock_init();
+
+    /* Inicializar configuración eventcount cíclico (TDMA). */
+    core->cycle_period_ns = core->config.cycle_period_ns ? core->config.cycle_period_ns : 0;
+    core->spin_guard_ns = core->config.spin_guard_ns ? core->config.spin_guard_ns : 15000; /* 15µs por defecto */
+    core->next_cycle_deadline = 0;
+
     /* RT-3: memoria bloqueada y sin page faults en el camino caliente. */
     if (core->config.lock_memory) {
         (void)mem_lock_all();
@@ -333,7 +523,7 @@ status_t init(handle_t* handle, const config_t* config) {
         }
     } else {
         /* I-1: anillo de ranuras de evento en línea (sin pool ni indirección). */
-        core->slot_ring = (event_t*)aligned_alloc(
+        core->slot_ring = (event_t*)tux_aligned_alloc(
             CACHELINE, (size_t)EVENT_RING_SLOTS * sizeof(event_t));
         if (!core->slot_ring) {
             free(core);
@@ -358,6 +548,42 @@ status_t init(handle_t* handle, const config_t* config) {
         sched_isolation_print(&core->isolation);
     }
 
+    /* I+D+i: gestión de IRQ y detección de SMI para mitigar WCET spikes.
+     * Mover IRQs fuera de CPUs aisladas y activar monitor de SMI. */
+    if (core->config.lock_memory && core->kernel.isolcpus) {
+        irq_table_t irq_table;
+        if (irq_table_init(&irq_table) == SUCCESS) {
+            cpu_set_t isolated_cpus;
+            CPU_ZERO(&isolated_cpus);
+            for (uint32_t i = 0; i < core->isolation.num_isolated; i++) {
+                CPU_SET(core->isolation.isolated[i], &isolated_cpus);
+            }
+            uint32_t moved = irq_move_away_from_isolated(&irq_table, &isolated_cpus);
+            if (moved > 0) {
+                printf("[libtuxwarp] IRQ: %u interrupciones movidas fuera de CPUs aisladas\n", moved);
+            }
+            irq_table_destroy(&irq_table);
+        }
+
+        smi_info_t smi_info;
+        if (smi_init(&smi_info) == SUCCESS) {
+            smi_print(&smi_info);
+        }
+
+        /* I+D+i: Bloquear C-states profundos en CPUs aisladas via /dev/cpu_dma_latency.
+         * Esto elimina latencia de despertar de 15-25 µs (Zen 2) / 10-20 µs (Intel).
+         * Se hace solo cuando hay CPUs aisladas y memoria bloqueada (camino RT).
+         * Usamos kernel.isolated_cpu_count que parsea correctamente "domain,managed_irq". */
+        if (core->config.lock_memory && core->kernel.isolated_cpu_count > 0) {
+            status_t err = power_dma_latency_lock(&core->dma_latency_handle);
+            if (err == SUCCESS) {
+                printf("[libtuxwarp] Power: C-states profundos bloqueados (DMA latency = 0 ns)\n");
+            } else if (err == ERROR_NOTSUP) {
+                printf("[libtuxwarp] Power: /dev/cpu_dma_latency no disponible (requiere root/CAP_SYS_ADMIN)\n");
+            }
+        }
+    }
+
     /*
      * B-2: los hilos de tick solo se crean si el usuario los pide (num_cpus > 0)
      * y nunca sobre CPUs aisladas. El diseño anterior creaba uno por CPU para
@@ -370,7 +596,14 @@ status_t init(handle_t* handle, const config_t* config) {
     if (core->config.num_cpus > 0) {
         filter_worker_cpus(core);
         if (core->config.num_cpus > 0) {
+#if TUX_PLATFORM_LINUX
             core->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+#else
+            /* Darwin: sin eventfd. Los hilos de tick no usan timerfd/poll, sino
+             * el bucle de sueño absoluto que revisa `running` en cada tick, por
+             * lo que no necesitan descriptor de parada. */
+            core->stop_fd = -1;
+#endif
         }
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -423,8 +656,11 @@ status_t tuxwarp_shutdown(handle_t handle) {
         bounded_destroy(&core->bounded);
         mem_pool_delete(core->pool);
     } else {
-        free(core->slot_ring);
+        tux_aligned_free(core->slot_ring);
     }
+
+    /* I+D+i: Liberar bloqueo de C-states (restaura latencia DMA anterior). */
+    power_dma_latency_unlock(&core->dma_latency_handle);
 
     free(core);
 
@@ -456,6 +692,8 @@ static inline bool core_try_pop(core_t* core, event_t* out) {
     if (tail == head) {
         return false;
     }
+    /* I+D+i: prefetch de la siguiente ranura para el consumidor. */
+    __builtin_prefetch(&core->slot_ring[(tail + 1) & EVENT_RING_MASK], 0, 3);
     memcpy(out, &core->slot_ring[tail & EVENT_RING_MASK], sizeof(event_t));
     atomic_store_explicit(&core->ring_tail, tail + 1u, memory_order_release);
     return true;
@@ -485,6 +723,8 @@ status_t event_publish(handle_t handle, const void* data, uint32_t size) {
         }
 
         event_t* ev = &core->slot_ring[head & EVENT_RING_MASK];
+        /* I+D+i: prefetch de la siguiente ranura para reducir miss de caché. */
+        __builtin_prefetch(&core->slot_ring[(head + 1) & EVENT_RING_MASK], 1, 3);
         ev->timestamp_ns = now;
         ev->cpu_id = current_cpu();
         ev->sequence = seq;
@@ -505,6 +745,8 @@ status_t event_publish(handle_t handle, const void* data, uint32_t size) {
     if (!event) {
         return ERROR_FULL;
     }
+    /* I+D+i: prefetch del bloque asignado para reducir latencia de primera escritura. */
+    __builtin_prefetch(event, 1, 3);
     event->timestamp_ns = now;
     event->cpu_id = current_cpu();
     event->sequence = seq;
@@ -538,37 +780,7 @@ status_t event_subscribe(handle_t handle, event_t* event,
         return ERROR_TIMEOUT;
     }
 
-    const uint64_t deadline = get_timestamp_ns() + (uint64_t)timeout_us * 1000u;
-
-    for (;;) {
-        /*
-         * B-1 (eventcount): se lee la secuencia ANTES de comprobar la cola. Si
-         * el productor publica después, incrementa la secuencia y el futex
-         * devuelve EAGAIN al instante; si publica antes, la cola ya lo ve.
-         */
-        const uint32_t seq = atomic_load_explicit(&core->event_seq, memory_order_acquire);
-        if (core_try_pop(core, event)) {
-            return SUCCESS;
-        }
-        if (!atomic_load_explicit(&core->running, memory_order_acquire)) {
-            return ERROR_TIMEOUT;
-        }
-
-        const uint64_t now = get_timestamp_ns();
-        if (now >= deadline) {
-            return ERROR_TIMEOUT;
-        }
-        const uint64_t remaining = deadline - now;
-
-        atomic_fetch_add_explicit(&core->waiters, 1u, memory_order_seq_cst);
-        /* Reintento: evita la ventana entre leer `seq` y dormir. */
-        if (core_try_pop(core, event)) {
-            atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
-            return SUCCESS;
-        }
-        (void)futex_wait(&core->event_seq, seq, remaining);
-        atomic_fetch_sub_explicit(&core->waiters, 1u, memory_order_seq_cst);
-    }
+    return event_wait(core, event, timeout_us);
 }
 
 /* ------------------------------------------------------------------------ */

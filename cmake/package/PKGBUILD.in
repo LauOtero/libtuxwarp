@@ -1,0 +1,22 @@
+# ============================================================================
+# PKGBUILD — Arch Linux / CachyOS / Manjaro / EndeavourOS
+# ============================================================================
+# Generado por CMake (cmake/package/PKGBUILD.in). NO EDITAR.
+# Empaqueta el árbol de instalación ya construido por CMake.
+# ============================================================================
+
+pkgname=libtuxwarp
+pkgver=@PROJECT_VERSION@
+pkgrel=1
+pkgdesc="Proveedor de red determinista (EtherCAT + EtherTux) del ecosistema TuxedoRT (@TUXWARP_PKG_ARCH@)"
+arch=('@TUXWARP_PKG_ARCH@')
+url="https://github.com/TuxedoRT"
+license=('MIT')
+depends=('glibc')
+provides=('libtuxwarp.so')
+source=()
+sha256sums=()
+
+package() {
+    DESTDIR="$pkgdir" cmake --install "@TUXWARP_ARCH_BUILD_DIR@" --prefix /usr
+}

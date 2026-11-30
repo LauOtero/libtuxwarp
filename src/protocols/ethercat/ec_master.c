@@ -7,6 +7,7 @@
  * caliente.
  */
 #include "ec_internal.h"
+#include "simd.h"   /* simd_memcpy: copia de la imagen de proceso (PDO) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -164,7 +165,7 @@ int ec_call(ec_master_t* master, uint8_t cmd, uint32_t address,
         *wc = d.working_counter;
     }
     if (rdata && d.data && d.data_len >= len && len > 0u) {
-        memcpy(rdata, d.data, len);
+        simd_memcpy(rdata, d.data, (size_t)len);
     }
     return (d.working_counter > 0u) ? 0 : -1;
 }
@@ -345,7 +346,7 @@ int ec_master_receive_processdata(ec_master_t* master, uint32_t timeout_us) {
     }
 
     if (d.data && d.data_len >= master->iomap_size) {
-        memcpy(master->iomap, d.data, master->iomap_size);
+        simd_memcpy(master->iomap, d.data, (size_t)master->iomap_size);
     }
 
     master->working_counter = d.working_counter;
@@ -386,7 +387,7 @@ int ec_master_send(ec_master_t* master, const uint8_t* datagrams, uint32_t len) 
     }
 
     ec_frame_begin(master->port.mac, master->tx_frame);
-    memcpy(master->tx_frame + EC_ETH_HDR_LEN + EC_ECAT_HDR_LEN, datagrams, len);
+    simd_memcpy(master->tx_frame + EC_ETH_HDR_LEN + EC_ECAT_HDR_LEN, datagrams, (size_t)len);
     ec_frame_commit(master->tx_frame, len);
 
     master->tx_frame_len = frame_len;
@@ -418,6 +419,6 @@ int ec_master_recv(ec_master_t* master, uint8_t* buffer, uint32_t bufsize,
     if (dgr_len > bufsize) {
         dgr_len = bufsize;
     }
-    memcpy(buffer, master->rx_frame + off, dgr_len);
+    simd_memcpy(buffer, master->rx_frame + off, (size_t)dgr_len);
     return (int)dgr_len;
 }

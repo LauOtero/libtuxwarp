@@ -244,7 +244,12 @@ void* mem_pool_alloc(mem_pool_t* pool) {
         return NULL;
     }
     void* block = NULL;
-    return bounded_pop(&pool->freeq, &block) ? block : NULL;
+    bool ok = bounded_pop(&pool->freeq, &block);
+    if (ok) {
+        /* I+D+i: prefetch del bloque para reducir miss de caché en primera escritura. */
+        __builtin_prefetch(block, 1, 3);
+    }
+    return ok ? block : NULL;
 }
 
 void mem_pool_free(mem_pool_t* pool, void* block) {

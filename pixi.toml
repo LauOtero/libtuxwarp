@@ -1,0 +1,17 @@
+[workspace]
+authors = ["TuxedoRT Team <dev@tuxrt.io>"]
+channels = [
+    "conda-forge",
+    "https://repo.prefix.dev/modular-community",
+    "https://conda.modular.com/max/"
+]
+name = "libtuxwarp"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[dependencies]
+# Compilador de Mojo
+mojo = ">=1.2.0,<2"
+python = ">=3.12"
+
+[tasks]

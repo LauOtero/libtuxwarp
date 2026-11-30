@@ -7,6 +7,7 @@
  * hardware.
  */
 #include "ec_internal.h"
+#include "simd.h"   /* simd_memcpy / simd_batch_zero: dispatch runtime */
 
 #include <string.h>
 
@@ -48,11 +49,11 @@ uint32_t ec_datagram_build(uint8_t* out, uint32_t out_size,
     uint8_t* payload = out + EC_DGR_HDR_LEN;
     if (len > 0u) {
         if (data) {
-            memcpy(payload, data, len);
+            simd_memcpy(payload, data, (size_t)len);
         } else {
             /* En comandos de lectura el maestro deja el área en un estado
              * conocido (esclava la sobrescribe). */
-            memset(payload, 0, len);
+            simd_batch_zero(payload, (size_t)len);
         }
     }
 

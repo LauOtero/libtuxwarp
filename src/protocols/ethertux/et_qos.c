@@ -74,13 +74,6 @@ static void qos_refill_all(et_qos_t* q, uint64_t now_ns) {
     }
 }
 
-/* Lazy refill: solo actualiza el bucket solicitado. Los demás se refillan
- * periódicamente (cada 1 ms) o cuando se consultan vía backpressure. */
-static void qos_refill_lazy(et_qos_t* q, uint8_t cls, uint64_t now_ns) {
-    bucket_refill(&q->tb[cls], &q->cfg.bucket[cls], q->rate_q32[cls], now_ns);
-    q->last_refill_ns = now_ns;
-}
-
 /* Ocupación del bucket en porcentaje (100 % = vacío), sin división. */
 static uint32_t bucket_occupancy(const et_qos_t* q, unsigned cls) {
     uint32_t burst = q->cfg.bucket[cls].burst_bytes;

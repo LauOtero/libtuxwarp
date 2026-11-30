@@ -20,29 +20,23 @@
 /* Configuraciones de rendimiento adicionales */
 #define CONFIG_MIN_PRIORITY 10
 #define CONFIG_RT_STACK_SIZE (128 * 1024)
-#define CONFIG_MAX_ADAPTERS TUXRT_MAX_ADAPTERS
+#define CONFIG_MAX_ADAPTERS TUXWARP_MAX_ADAPTERS
 
 /* Helper: obtener timestamp monotonic RAW (RT-safe) */
-static inline tuxrt_timestamp_ns_t now_ns(void) {
+static inline tuxwarp_timestamp_ns_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-    return (tuxrt_timestamp_ns_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
-/* Helper: establecer política de tiempo real */
-static void set_realtime_priority(int priority) {
-    struct sched_param param = { .sched_priority = priority };
-    pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    return (tuxwarp_timestamp_ns_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
 /* ============================================================================
  * Implementación de funciones SIRC - Health Management
  * ============================================================================ */
 
-void tuxrt_sirc_update_health_success(tuxrt_transport_adapter_t* adapter) {
+void tuxwarp_sirc_update_health_success(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter) return;
 
-    tuxrt_timestamp_ns_t now = now_ns();
+    tuxwarp_timestamp_ns_t now = now_ns();
 
     pthread_mutex_lock(&adapter->mutex);
 
@@ -61,17 +55,17 @@ void tuxrt_sirc_update_health_success(tuxrt_transport_adapter_t* adapter) {
     }
 
     /* Circuit breaker: cerrar si estaba ABRIento */
-    if (adapter->health.cb_state == TUXRT_CB_OPEN) {
-        adapter->health.cb_state = TUXRT_CB_HALF_OPEN;
+    if (adapter->health.cb_state == TUXWARP_CB_OPEN) {
+        adapter->health.cb_state = TUXWARP_CB_HALF_OPEN;
     }
 
     pthread_mutex_unlock(&adapter->mutex);
 }
 
-void tuxrt_sirc_update_health_failure(tuxrt_transport_adapter_t* adapter) {
+void tuxwarp_sirc_update_health_failure(tuxwarp_transport_adapter_t* adapter) {
     if (!adapter) return;
 
-    tuxrt_timestamp_ns_t now = now_ns();
+    tuxwarp_timestamp_ns_t now = now_ns();
 
     pthread_mutex_lock(&adapter->mutex);
 
@@ -85,7 +79,7 @@ void tuxrt_sirc_update_health_failure(tuxrt_transport_adapter_t* adapter) {
     /* Circuit breaker: abrir si threshold excedido */
     if (adapter->health.consecutive_failures >= 5 &&
         adapter->health.error_rate > 0.1) {
-        adapter->health.cb_state = TUXRT_CB_OPEN;
+        adapter->health.cb_state = TUXWARP_CB_OPEN;
     }
 
     pthread_mutex_unlock(&adapter->mutex);
@@ -95,11 +89,11 @@ void tuxrt_sirc_update_health_failure(tuxrt_transport_adapter_t* adapter) {
  * Registro de transportes (legacy - para compatibilidad)
  * ============================================================================ */
 
-tuxrt_err_t tuxrt_sirc_register_transport(tuxrt_sirc_t* sirc,
-                                         const tuxrt_transport_adapter_config_t* cfg,
-                                         const tuxrt_transport_vtable_t* vtable) {
+tuxwarp_err_t tuxwarp_sirc_register_transport(tuxwarp_sirc_t* sirc,
+                                         const tuxwarp_transport_adapter_config_t* cfg,
+                                         const tuxwarp_transport_vtable_t* vtable) {
     if (!sirc || !cfg || !vtable) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     pthread_mutex_lock(&sirc->mutex);
@@ -108,7 +102,7 @@ tuxrt_err_t tuxrt_sirc_register_transport(tuxrt_sirc_t* sirc,
     size_t idx = sirc->adapter_count;
     if (idx >= CONFIG_MAX_ADAPTERS) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
     /* Si ya existe un adaptador para este device, reemplazarlo */
@@ -127,10 +121,10 @@ tuxrt_err_t tuxrt_sirc_register_transport(tuxrt_sirc_t* sirc,
     }
 
     /* Crear nuevo adaptador */
-    tuxrt_transport_adapter_t* adapter = calloc(1, sizeof(tuxrt_transport_adapter_t));
+    tuxwarp_transport_adapter_t* adapter = calloc(1, sizeof(tuxwarp_transport_adapter_t));
     if (!adapter) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_NOMEM;
+        return TUXWARP_ERR_NOMEM;
     }
 
     adapter->vtable = vtable;
@@ -142,7 +136,7 @@ tuxrt_err_t tuxrt_sirc_register_transport(tuxrt_sirc_t* sirc,
     adapter->health.consecutive_successes = 0;
     adapter->health.error_rate = 0.0;
     adapter->health.avg_latency_ns = 0.0;
-    adapter->health.cb_state = TUXRT_CB_CLOSED;
+    adapter->health.cb_state = TUXWARP_CB_CLOSED;
     adapter->health.packet_sent = 0;
     adapter->health.packet_received = 0;
     adapter->health.packet_dropped = 0;
@@ -153,15 +147,15 @@ tuxrt_err_t tuxrt_sirc_register_transport(tuxrt_sirc_t* sirc,
     sirc->active_adapter_count = (uint32_t)sirc->adapter_count;
 
     pthread_mutex_unlock(&sirc->mutex);
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-tuxrt_err_t tuxrt_sirc_set_active_transport(tuxrt_sirc_t* sirc, tuxrt_transport_type_t type) {
-    if (!sirc) return TUXRT_ERR_INVAL;
+tuxwarp_err_t tuxwarp_sirc_set_active_transport(tuxwarp_sirc_t* sirc, tuxwarp_transport_type_t type) {
+    if (!sirc) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
-    tuxrt_transport_adapter_t* current = NULL;
+    tuxwarp_transport_adapter_t* current = NULL;
 
     /* Buscar adaptador del tipo solicitado */
     for (size_t i = 0; i < sirc->adapter_count; i++) {
@@ -176,7 +170,7 @@ tuxrt_err_t tuxrt_sirc_set_active_transport(tuxrt_sirc_t* sirc, tuxrt_transport_
 
     if (!current) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_NOENT;
+        return TUXWARP_ERR_NOENT;
     }
 
     /* Desactivar adaptador activo actual */
@@ -191,8 +185,8 @@ tuxrt_err_t tuxrt_sirc_set_active_transport(tuxrt_sirc_t* sirc, tuxrt_transport_
 
     /* Activar nuevo adaptador */
     if (current->vtable && current->vtable->open) {
-        tuxrt_err_t err = current->vtable->open(current);
-        if (err != TUXRT_OK) {
+        tuxwarp_err_t err = current->vtable->open(current);
+        if (err != TUXWARP_OK) {
             pthread_mutex_unlock(&sirc->mutex);
             return err;
         }
@@ -202,45 +196,45 @@ tuxrt_err_t tuxrt_sirc_set_active_transport(tuxrt_sirc_t* sirc, tuxrt_transport_
     sirc->next_adapter_idx = (uint32_t)(current - sirc->adapters[0]) % sirc->adapter_count;
 
     pthread_mutex_unlock(&sirc->mutex);
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-tuxrt_err_t tuxrt_sirc_trigger_failover(tuxrt_sirc_t* sirc, tuxrt_transport_type_t target) {
+tuxwarp_err_t tuxwarp_sirc_trigger_failover(tuxwarp_sirc_t* sirc, tuxwarp_transport_type_t target) {
     if (!sirc || !sirc->config.enable_failover) {
-        return TUXRT_ERR_NOENT;
+        return TUXWARP_ERR_NOENT;
     }
-    return tuxrt_sirc_set_active_transport(sirc, target);
+    return tuxwarp_sirc_set_active_transport(sirc, target);
 }
 
 /* ============================================================================
  * Convenience wrappers
  * ============================================================================ */
 
-tuxrt_err_t tuxrt_sirc_register_ethertux(tuxrt_sirc_t* sirc,
-                                        const tuxrt_transport_adapter_config_t* cfg) {
-    if (!sirc || !cfg) return TUXRT_ERR_INVAL;
-    return tuxrt_sirc_register_transport(sirc, cfg, &tuxrt_transport_ethertux_vtable);
+tuxwarp_err_t tuxwarp_sirc_register_ethertux(tuxwarp_sirc_t* sirc,
+                                        const tuxwarp_transport_adapter_config_t* cfg) {
+    if (!sirc || !cfg) return TUXWARP_ERR_INVAL;
+    return tuxwarp_sirc_register_transport(sirc, cfg, &tuxwarp_transport_ethertux_vtable);
 }
 
-tuxrt_err_t tuxrt_sirc_register_ethercat(tuxrt_sirc_t* sirc,
-                                          const tuxrt_transport_adapter_config_t* cfg) {
-    if (!sirc || !cfg) return TUXRT_ERR_INVAL;
-    return tuxrt_sirc_register_transport(sirc, cfg, &tuxrt_transport_ethercat_vtable);
+tuxwarp_err_t tuxwarp_sirc_register_ethercat(tuxwarp_sirc_t* sirc,
+                                          const tuxwarp_transport_adapter_config_t* cfg) {
+    if (!sirc || !cfg) return TUXWARP_ERR_INVAL;
+    return tuxwarp_sirc_register_transport(sirc, cfg, &tuxwarp_transport_ethercat_vtable);
 }
 
 /* ============================================================================
  * NUEVAS IMPLEMENTACIONES: Multi-NIC y Balanceo Automático
  * ============================================================================ */
 
-tuxrt_err_t tuxrt_sirc_create_multi(const tuxrt_sirc_multi_nic_config_t* cfg,
+tuxwarp_err_t tuxwarp_sirc_create_multi(const tuxwarp_sirc_multi_nic_config_t* cfg,
                                      size_t max_adapters,
-                                     tuxrt_sirc_t** out_sirc) {
+                                     tuxwarp_sirc_t** out_sirc) {
     if (!cfg || !out_sirc || max_adapters == 0 || max_adapters > CONFIG_MAX_ADAPTERS) {
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
-    tuxrt_sirc_t* sirc = calloc(1, sizeof(tuxrt_sirc_t));
-    if (!sirc) return TUXRT_ERR_NOMEM;
+    tuxwarp_sirc_t* sirc = calloc(1, sizeof(tuxwarp_sirc_t));
+    if (!sirc) return TUXWARP_ERR_NOMEM;
 
     sirc->config = *cfg;
     if (sirc->config.max_adapters == 0) {
@@ -254,21 +248,21 @@ tuxrt_err_t tuxrt_sirc_create_multi(const tuxrt_sirc_multi_nic_config_t* cfg,
     sirc->initialized = true;
 
     *out_sirc = sirc;
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-tuxrt_err_t tuxrt_sirc_get_adapter(tuxrt_sirc_t* sirc, size_t index,
-                                   tuxrt_transport_adapter_t** out_adapter) {
-    if (!sirc || !out_adapter) return TUXRT_ERR_INVAL;
-    if (index >= sirc->adapter_count) return TUXRT_ERR_NOENT;
+tuxwarp_err_t tuxwarp_sirc_get_adapter(tuxwarp_sirc_t* sirc, size_t index,
+                                   tuxwarp_transport_adapter_t** out_adapter) {
+    if (!sirc || !out_adapter) return TUXWARP_ERR_INVAL;
+    if (index >= sirc->adapter_count) return TUXWARP_ERR_NOENT;
 
     *out_adapter = sirc->adapters[index];
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
 /* Seleccionar adaptador óptimo usando priority_map para O(1) selección */
-static tuxrt_transport_adapter_t* select_optimal_adapter(tuxrt_sirc_t* sirc,
-                                                          tuxrt_timestamp_ns_t deadline) {
+static tuxwarp_transport_adapter_t* select_optimal_adapter(tuxwarp_sirc_t* sirc,
+                                                          tuxwarp_timestamp_ns_t deadline) {
     if (!sirc->config.enable_load_balancing || sirc->adapter_count == 0) {
         return NULL;
     }
@@ -286,9 +280,9 @@ static tuxrt_transport_adapter_t* select_optimal_adapter(tuxrt_sirc_t* sirc,
             /* pidx == 0xFF significa "ningún adaptador" */
             if (pidx == 0xFF) continue;
 
-            tuxrt_transport_adapter_t* adapter = sirc->adapters[pidx];
+            tuxwarp_transport_adapter_t* adapter = sirc->adapters[pidx];
             if (!adapter || !adapter->active ||
-                adapter->health.cb_state != TUXRT_CB_CLOSED) continue;
+                adapter->health.cb_state != TUXWARP_CB_CLOSED) continue;
 
             /* Verificar si este es el mejor para este nivel de prioridad */
             if (best_priority == -1 || pri < best_priority) {
@@ -302,18 +296,18 @@ static tuxrt_transport_adapter_t* select_optimal_adapter(tuxrt_sirc_t* sirc,
 
     /* Si encontramos por priority_map, usarlo directamente (O(1)) */
     if (best_idx != (size_t)-1) {
-        tuxrt_transport_adapter_t* best = sirc->adapters[best_idx];
+        tuxwarp_transport_adapter_t* best = sirc->adapters[best_idx];
         return best;
     }
 
     /* Fallback: scoring Q16 tradicional si no hay priority_map configurado */
-    tuxrt_transport_adapter_t* best = NULL;
+    tuxwarp_transport_adapter_t* best = NULL;
     uint32_t best_score = 0xFFFFFFFF; /* Q16 score: menor es mejor */
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter || !adapter->active ||
-            adapter->health.cb_state != TUXRT_CB_CLOSED) continue;
+            adapter->health.cb_state != TUXWARP_CB_CLOSED) continue;
 
         /* Q16 fixed-point score:
          * score = (error_rate * 7 + latency_weighted * 3) >> 4
@@ -332,16 +326,16 @@ static tuxrt_transport_adapter_t* select_optimal_adapter(tuxrt_sirc_t* sirc,
     return best;
 }
 
-tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
+tuxwarp_err_t tuxwarp_sirc_send_multi(tuxwarp_sirc_t* sirc,
                                   const uint8_t* data, size_t len,
-                                  tuxrt_timestamp_ns_t deadline,
+                                  tuxwarp_timestamp_ns_t deadline,
                                   size_t* out_used_index) {
-    if (!sirc || !data || len == 0) return TUXRT_ERR_INVAL;
+    if (!sirc || !data || len == 0) return TUXWARP_ERR_INVAL;
 
     /* Intentar con adaptador activo principal primero */
     pthread_mutex_lock(&sirc->mutex);
 
-    tuxrt_transport_adapter_t* primary = NULL;
+    tuxwarp_transport_adapter_t* primary = NULL;
     for (size_t i = 0; i < sirc->adapter_count; i++) {
         if (sirc->adapters[i] && sirc->adapters[i]->active) {
             primary = sirc->adapters[i];
@@ -352,7 +346,7 @@ tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
     pthread_mutex_unlock(&sirc->mutex);
 
     if (primary) {
-        tuxrt_err_t err = primary->vtable->send(primary, data, len, deadline);
+        tuxwarp_err_t err = primary->vtable->send(primary, data, len, deadline);
 
         /* Actualizar estadísticas de throughput */
         pthread_mutex_lock(&primary->mutex);
@@ -363,7 +357,7 @@ tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
         }
         pthread_mutex_unlock(&primary->mutex);
 
-        if (err == TUXRT_OK && out_used_index) {
+        if (err == TUXWARP_OK && out_used_index) {
             *out_used_index = primary - sirc->adapters[0];
         }
         return err;
@@ -371,9 +365,9 @@ tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
 
     /* No hay adaptador activo, intentar con balanceo automático */
     if (sirc->config.enable_load_balancing) {
-        tuxrt_transport_adapter_t* adapter = select_optimal_adapter(sirc, deadline);
+        tuxwarp_transport_adapter_t* adapter = select_optimal_adapter(sirc, deadline);
         if (adapter) {
-            tuxrt_err_t err = adapter->vtable->send(adapter, data, len, deadline);
+            tuxwarp_err_t err = adapter->vtable->send(adapter, data, len, deadline);
 
             pthread_mutex_lock(&adapter->mutex);
             adapter->health.packet_sent++;
@@ -386,25 +380,25 @@ tuxrt_err_t tuxrt_sirc_send_multi(tuxrt_sirc_t* sirc,
         }
     }
 
-    return TUXRT_ERR_NOT_INITIALIZED;
+    return TUXWARP_ERR_NOT_INITIALIZED;
 }
 
-tuxrt_err_t tuxrt_sirc_recv_multi(tuxrt_sirc_t* sirc,
+tuxwarp_err_t tuxwarp_sirc_recv_multi(tuxwarp_sirc_t* sirc,
                                   uint8_t* buf, size_t* len,
-                                  tuxrt_timestamp_ns_t deadline) {
-    if (!sirc || !buf || !len || *len == 0) return TUXRT_ERR_INVAL;
+                                  tuxwarp_timestamp_ns_t deadline) {
+    if (!sirc || !buf || !len || *len == 0) return TUXWARP_ERR_INVAL;
 
     /* Buscar adaptador con datos disponibles (polling activo) */
     pthread_mutex_lock(&sirc->mutex);
 
     /* Priorizar adaptadores con menor latency */
-    tuxrt_transport_adapter_t* best = NULL;
-    double best_latency = UINT64_MAX;
+    tuxwarp_transport_adapter_t* best = NULL;
+    double best_latency = (double)UINT64_MAX;
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter || !adapter->active ||
-            adapter->health.cb_state != TUXRT_CB_CLOSED) continue;
+            adapter->health.cb_state != TUXWARP_CB_CLOSED) continue;
 
         if (adapter->health.avg_latency_ns < best_latency) {
             best_latency = adapter->health.avg_latency_ns;
@@ -415,9 +409,9 @@ tuxrt_err_t tuxrt_sirc_recv_multi(tuxrt_sirc_t* sirc,
     pthread_mutex_unlock(&sirc->mutex);
 
     if (best) {
-        tuxrt_err_t err = best->vtable->recv(best, buf, len, deadline);
+        tuxwarp_err_t err = best->vtable->recv(best, buf, len, deadline);
 
-        if (err == TUXRT_OK) {
+        if (err == TUXWARP_OK) {
             pthread_mutex_lock(&best->mutex);
             best->health.packet_received++;
             pthread_mutex_unlock(&best->mutex);
@@ -425,33 +419,33 @@ tuxrt_err_t tuxrt_sirc_recv_multi(tuxrt_sirc_t* sirc,
         return err;
     }
 
-    return TUXRT_ERR_NOT_INITIALIZED;
+    return TUXWARP_ERR_NOT_INITIALIZED;
 }
 
-void tuxrt_sirc_update_multi_health(tuxrt_sirc_t* sirc) {
+void tuxwarp_sirc_update_multi_health(tuxwarp_sirc_t* sirc) {
     if (!sirc) return;
 
     pthread_mutex_lock(&sirc->mutex);
 
     /* Actualizar salud histórica */
-    tuxrt_timestamp_ns_t now = now_ns();
+    tuxwarp_timestamp_ns_t now = now_ns();
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter) continue;
 
         /* Actualizar promedio de latencia en array circular */
         if (adapter->health.last_success_ns > 0) {
             double latency = (double)(now - adapter->health.last_success_ns);
             sirc->latency_history[sirc->latency_history_idx] = latency;
-            sirc->latency_history_idx = (sirc->latency_history_idx + 1) % TUXRT_HEALTH_HISTORY_SIZE;
+            sirc->latency_history_idx = (sirc->latency_history_idx + 1) % TUXWARP_HEALTH_HISTORY_SIZE;
         }
 
         /* Verificar circuit breaker y reset si es necesario */
-        if (adapter->health.cb_state == TUXRT_CB_OPEN) {
+        if (adapter->health.cb_state == TUXWARP_CB_OPEN) {
             if (now_ns() - adapter->health.last_state_change_ns >
                 (uint64_t)sirc->config.recovery_timeout_ms * 1000000) {
-                adapter->health.cb_state = TUXRT_CB_HALF_OPEN;
+                adapter->health.cb_state = TUXWARP_CB_HALF_OPEN;
             }
         }
     }
@@ -459,19 +453,19 @@ void tuxrt_sirc_update_multi_health(tuxrt_sirc_t* sirc) {
     pthread_mutex_unlock(&sirc->mutex);
 }
 
-tuxrt_err_t tuxrt_sirc_activate_adapter(tuxrt_sirc_t* sirc, size_t index) {
-    if (!sirc || index >= sirc->adapter_count) return TUXRT_ERR_INVAL;
+tuxwarp_err_t tuxwarp_sirc_activate_adapter(tuxwarp_sirc_t* sirc, size_t index) {
+    if (!sirc || index >= sirc->adapter_count) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
-    tuxrt_transport_adapter_t* adapter = sirc->adapters[index];
+    tuxwarp_transport_adapter_t* adapter = sirc->adapters[index];
     if (!adapter || !adapter->vtable->open) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_INVAL;
+        return TUXWARP_ERR_INVAL;
     }
 
-    tuxrt_err_t err = adapter->vtable->open(adapter);
-    if (err == TUXRT_OK) {
+    tuxwarp_err_t err = adapter->vtable->open(adapter);
+    if (err == TUXWARP_OK) {
         adapter->active = true;
     }
 
@@ -479,15 +473,15 @@ tuxrt_err_t tuxrt_sirc_activate_adapter(tuxrt_sirc_t* sirc, size_t index) {
     return err;
 }
 
-tuxrt_err_t tuxrt_sirc_deactivate_adapter(tuxrt_sirc_t* sirc, size_t index) {
-    if (!sirc || index >= sirc->adapter_count) return TUXRT_ERR_INVAL;
+tuxwarp_err_t tuxwarp_sirc_deactivate_adapter(tuxwarp_sirc_t* sirc, size_t index) {
+    if (!sirc || index >= sirc->adapter_count) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
-    tuxrt_transport_adapter_t* adapter = sirc->adapters[index];
+    tuxwarp_transport_adapter_t* adapter = sirc->adapters[index];
     if (!adapter) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_NOENT;
+        return TUXWARP_ERR_NOENT;
     }
 
     if (adapter->vtable->close) {
@@ -496,13 +490,13 @@ tuxrt_err_t tuxrt_sirc_deactivate_adapter(tuxrt_sirc_t* sirc, size_t index) {
     adapter->active = false;
 
     pthread_mutex_unlock(&sirc->mutex);
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-tuxrt_err_t tuxrt_sirc_get_multi_stats(tuxrt_sirc_t* sirc,
-                                       tuxrt_health_stats_t* out_stats,
+tuxwarp_err_t tuxwarp_sirc_get_multi_stats(tuxwarp_sirc_t* sirc,
+                                       tuxwarp_health_stats_t* out_stats,
                                        size_t max_count, size_t* out_count) {
-    if (!sirc || !out_stats || max_count == 0) return TUXRT_ERR_INVAL;
+    if (!sirc || !out_stats || max_count == 0) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
@@ -517,10 +511,10 @@ tuxrt_err_t tuxrt_sirc_get_multi_stats(tuxrt_sirc_t* sirc,
     pthread_mutex_unlock(&sirc->mutex);
 
     if (out_count) *out_count = count;
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-void tuxrt_sirc_destroy_multi(tuxrt_sirc_t* sirc) {
+void tuxwarp_sirc_destroy_multi(tuxwarp_sirc_t* sirc) {
     if (!sirc) return;
 
     pthread_mutex_lock(&sirc->mutex);
@@ -541,118 +535,33 @@ void tuxrt_sirc_destroy_multi(tuxrt_sirc_t* sirc) {
 }
 
 /* ============================================================================
- * Algoritmo Adaptive con Machine Learning Simple
- * ============================================================================ */
-
-/* Modelo ML simple para selección adaptativa */
-typedef struct {
-    double latency_weight;
-    double error_weight;
-    double throughput_weight;
-    double stability_weight;
-    uint64_t update_count;
-} adaptive_ml_model_t;
-
-/* Inicializar modelo ML por adaptador */
-typedef struct {
-    adaptive_ml_model_t models[CONFIG_MAX_ADAPTERS];
-    double quality_history[CONFIG_MAX_ADAPTERS][64]; /* Historial de calidad por NIC */
-    size_t quality_history_idx[CONFIG_MAX_ADAPTERS];
-} adaptive_ml_context_t;
-
-static adaptive_ml_context_t g_adaptive_ctx = {0};
-
-/* Calcular puntuación de calidad adaptativa */
-static double adaptive_quality_score(const tuxrt_health_stats_t* health,
-                                     const adaptive_ml_model_t* model) {
-    if (!health || !model) return 1.0;
-
-    /* Normalizar latencia (0-50ms -> 0-1) */
-    double normalized_latency = (health->avg_latency_ns / 50000000.0);
-    double latency_score = 1.0 - (normalized_latency > 1.0 ? 1.0 : normalized_latency);
-
-    /* Error rate ya está normalizado 0-1 */
-    double error_score = 1.0 - health->error_rate;
-
-    /* Throughput normalizado (suponer máximo 1 Gbps) */
-    double throughput_score = health->throughput_mbps / 1000.0;
-
-    /* Estabilidad de consecutive_successes */
-    double stability = (double)health->consecutive_successes / 1000.0;
-    stability = stability > 1.0 ? 1.0 : stability;
-
-    /* Aplicar ponderaciones del modelo */
-    return (latency_score * model->latency_weight +
-            error_score * model->error_weight +
-            throughput_score * model->throughput_weight +
-            stability * model->stability_weight);
-}
-
-/* Actualizar pesos del modelo ML basado en resultados */
-static void adaptive_model_update(adaptive_ml_model_t* model,
-                                  double measured_latency,
-                                  int64_t actual_duration_ns) {
-    if (!model) return;
-
-    /* Ajuste adaptativo de pesos basado en error de predicción */
-    double predicted = (measured_latency / 1000000.0) / 50.0; /* Normalizado */
-    double actual = (double)actual_duration_ns / 100000000.0;
-
-    double error = predicted - actual;
-
-    /* Ajustar pesos proporcionalmente al error */
-    if (error > 0.1) {
-        /* Subestimamos latencia, aumentar peso de error */
-        model->error_weight = model->error_weight * 1.05;
-        model->stability_weight = model->stability_weight * 1.02;
-    } else if (error < -0.1) {
-        /* Sobrestimamos latencia, aumentar peso de latencia */
-        model->latency_weight = model->latency_weight * 1.05;
-    }
-
-    model->update_count++;
-
-    /* Normalizar pesos después de múltiples actualizaciones */
-    if (model->update_count % 100 == 0) {
-        double total = model->latency_weight + model->error_weight +
-                       model->throughput_weight + model->stability_weight;
-        if (total > 0) {
-            model->latency_weight /= total;
-            model->error_weight /= total;
-            model->throughput_weight /= total;
-            model->stability_weight /= total;
-        }
-    }
-}
-
-/* ============================================================================
  * Implementaciones de APIs faltantes
  * ============================================================================ */
 
-API tuxrt_err_t tuxrt_sirc_send_multi_priority(tuxrt_sirc_t* sirc,
+API tuxwarp_err_t tuxwarp_sirc_send_multi_priority(tuxwarp_sirc_t* sirc,
                                                           const uint8_t* data, size_t len,
-                                                          tuxrt_nic_priority_t priority,
-                                                          tuxrt_timestamp_ns_t deadline,
+                                                          tuxwarp_nic_priority_t priority,
+                                                          tuxwarp_timestamp_ns_t deadline,
                                                           size_t* out_used_index) {
-    if (!sirc || !data || len == 0) return TUXRT_ERR_INVAL;
+    if (!sirc || !data || len == 0) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
     /* Buscar adaptador con prioridad adecuada */
-    tuxrt_transport_adapter_t* selected = NULL;
+    tuxwarp_transport_adapter_t* selected = NULL;
     int8_t selected_priority = 5; /* Lowest */
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter || !adapter->active ||
-            adapter->health.cb_state != TUXRT_CB_CLOSED) continue;
+            adapter->health.cb_state != TUXWARP_CB_CLOSED) continue;
 
         /* Verificar prioridad del adaptador */
         int8_t adapter_priority = adapter->priority;
-        if (adapter_priority < 0) adapter_priority = TUXRT_NIC_PRIORITY_NORMAL;
+        if (adapter_priority < 0) adapter_priority = TUXWARP_NIC_PRIORITY_NORMAL;
 
         /* Adaptador con prioridad requerida o superior */
-        if (adapter_priority <= priority && adapter_priority < selected_priority) {
+        if ((int)adapter_priority <= (int)priority && adapter_priority < selected_priority) {
             selected = adapter;
             selected_priority = adapter_priority;
         }
@@ -666,11 +575,11 @@ API tuxrt_err_t tuxrt_sirc_send_multi_priority(tuxrt_sirc_t* sirc,
     pthread_mutex_unlock(&sirc->mutex);
 
     if (!selected) {
-        return TUXRT_ERR_NOT_INITIALIZED;
+        return TUXWARP_ERR_NOT_INITIALIZED;
     }
 
     /* Enviar a través del adaptador seleccionado */
-    tuxrt_err_t err = selected->vtable->send(selected, data, len, deadline);
+    tuxwarp_err_t err = selected->vtable->send(selected, data, len, deadline);
 
     pthread_mutex_lock(&selected->mutex);
     selected->health.packet_sent++;
@@ -680,16 +589,16 @@ API tuxrt_err_t tuxrt_sirc_send_multi_priority(tuxrt_sirc_t* sirc,
     }
     pthread_mutex_unlock(&selected->mutex);
 
-    if (err == TUXRT_OK && out_used_index) {
+    if (err == TUXWARP_OK && out_used_index) {
         *out_used_index = selected - sirc->adapters[0];
     }
 
     return err;
 }
 
-API tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
-                                                         tuxrt_multi_nic_aggregate_stats_t* out_stats) {
-    if (!sirc || !out_stats) return TUXRT_ERR_INVAL;
+API tuxwarp_err_t tuxwarp_sirc_get_aggregate_stats(tuxwarp_sirc_t* sirc,
+                                                         tuxwarp_multi_nic_aggregate_stats_t* out_stats) {
+    if (!sirc || !out_stats) return TUXWARP_ERR_INVAL;
 
     memset(out_stats, 0, sizeof(*out_stats));
 
@@ -704,7 +613,7 @@ API tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
     int8_t min_priority = 5;
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter) continue;
 
         total_latency += adapter->health.avg_latency_ns;
@@ -713,12 +622,12 @@ API tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
         total_packets += adapter->health.packet_sent + adapter->health.packet_received;
         total_dropped += adapter->health.packet_dropped;
 
-        if (adapter->health.cb_state == TUXRT_CB_OPEN) {
+        if (adapter->health.cb_state == TUXWARP_CB_OPEN) {
             any_circuit_open = true;
         }
 
         int8_t p = adapter->priority;
-        if (p < 0) p = TUXRT_NIC_PRIORITY_NORMAL;
+        if (p < 0) p = TUXWARP_NIC_PRIORITY_NORMAL;
         if (p < min_priority) min_priority = p;
     }
 
@@ -734,11 +643,11 @@ API tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
     out_stats->last_adaptation_ns = atomic_load(&sirc->adaptation_timestamp);
 
     /* Calcular estadísticas adicionales */
-    double min_latency = UINT64_MAX;
+    double min_latency = (double)UINT64_MAX;
     double max_latency = 0;
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter) continue;
 
         if (adapter->health.avg_latency_ns > 0) {
@@ -755,35 +664,35 @@ API tuxrt_err_t tuxrt_sirc_get_aggregate_stats(tuxrt_sirc_t* sirc,
     }
 
     pthread_mutex_unlock(&sirc->mutex);
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-API tuxrt_err_t tuxrt_sirc_set_load_balance_algo(tuxrt_sirc_t* sirc,
-                                                           tuxrt_load_balance_algo_t algo) {
-    if (!sirc) return TUXRT_ERR_INVAL;
+API tuxwarp_err_t tuxwarp_sirc_set_load_balance_algo(tuxwarp_sirc_t* sirc,
+                                                           tuxwarp_load_balance_algo_t algo) {
+    if (!sirc) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
     sirc->config.load_balance_algo = algo;
     pthread_mutex_unlock(&sirc->mutex);
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-API tuxrt_err_t tuxrt_sirc_failover_to_interface(tuxrt_sirc_t* sirc,
+API tuxwarp_err_t tuxwarp_sirc_failover_to_interface(tuxwarp_sirc_t* sirc,
                                                             const char* ifname) {
-    if (!sirc || !ifname) return TUXRT_ERR_INVAL;
+    if (!sirc || !ifname) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
     /* Buscar adaptador por nombre de interfaz */
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter || !adapter->config.device_path) continue;
 
         if (strstr(adapter->config.device_path, ifname) != NULL) {
             /* Desactivar todos los demás adaptadores */
             for (size_t j = 0; j < sirc->adapter_count; j++) {
-                tuxrt_transport_adapter_t* other = sirc->adapters[j];
+                tuxwarp_transport_adapter_t* other = sirc->adapters[j];
                 if (!other) continue;
 
                 if (i != j) {
@@ -796,8 +705,8 @@ API tuxrt_err_t tuxrt_sirc_failover_to_interface(tuxrt_sirc_t* sirc,
                 /* Activar el adaptador objetivo */
                 if (i == j) {
                     if (adapter->vtable && adapter->vtable->open) {
-                        tuxrt_err_t err = adapter->vtable->open(adapter);
-                        if (err == TUXRT_OK) {
+                        tuxwarp_err_t err = adapter->vtable->open(adapter);
+                        if (err == TUXWARP_OK) {
                             adapter->active = true;
                         }
                         pthread_mutex_unlock(&sirc->mutex);
@@ -807,24 +716,24 @@ API tuxrt_err_t tuxrt_sirc_failover_to_interface(tuxrt_sirc_t* sirc,
             }
 
             pthread_mutex_unlock(&sirc->mutex);
-            return TUXRT_OK;
+            return TUXWARP_OK;
         }
     }
 
     pthread_mutex_unlock(&sirc->mutex);
-    return TUXRT_ERR_NOENT;
+    return TUXWARP_ERR_NOENT;
 }
 
-API tuxrt_err_t tuxrt_sirc_enumerate_interfaces(tuxrt_sirc_t* sirc,
+API tuxwarp_err_t tuxwarp_sirc_enumerate_interfaces(tuxwarp_sirc_t* sirc,
                                                           const char** out_ifaces,
                                                           size_t max_count, size_t* out_count) {
-    if (!sirc || !out_ifaces || max_count == 0) return TUXRT_ERR_INVAL;
+    if (!sirc || !out_ifaces || max_count == 0) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
     size_t count = 0;
     for (size_t i = 0; i < sirc->adapter_count && count < max_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (adapter && adapter->config.device_path) {
             out_ifaces[count] = adapter->config.device_path;
             count++;
@@ -834,16 +743,16 @@ API tuxrt_err_t tuxrt_sirc_enumerate_interfaces(tuxrt_sirc_t* sirc,
     pthread_mutex_unlock(&sirc->mutex);
 
     if (out_count) *out_count = count;
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-API void tuxrt_sirc_reset_multi_health(tuxrt_sirc_t* sirc) {
+API void tuxwarp_sirc_reset_multi_health(tuxwarp_sirc_t* sirc) {
     if (!sirc) return;
 
     pthread_mutex_lock(&sirc->mutex);
 
     for (size_t i = 0; i < sirc->adapter_count; i++) {
-        tuxrt_transport_adapter_t* adapter = sirc->adapters[i];
+        tuxwarp_transport_adapter_t* adapter = sirc->adapters[i];
         if (!adapter) continue;
 
         adapter->health.last_success_ns = 0;
@@ -853,7 +762,7 @@ API void tuxrt_sirc_reset_multi_health(tuxrt_sirc_t* sirc) {
         adapter->health.consecutive_successes = 0;
         adapter->health.error_rate = 0.0;
         adapter->health.avg_latency_ns = 0.0;
-        adapter->health.cb_state = TUXRT_CB_CLOSED;
+        adapter->health.cb_state = TUXWARP_CB_CLOSED;
         adapter->health.packet_sent = 0;
         adapter->health.packet_received = 0;
         adapter->health.packet_dropped = 0;
@@ -869,24 +778,24 @@ API void tuxrt_sirc_reset_multi_health(tuxrt_sirc_t* sirc) {
  * Fast Channel Switching Implementation
  * ============================================================================ */
 
-API tuxrt_err_t tuxrt_sirc_prepare_failover(tuxrt_sirc_t* sirc, size_t index) {
-    if (!sirc || index >= sirc->adapter_count) return TUXRT_ERR_INVAL;
+API tuxwarp_err_t tuxwarp_sirc_prepare_failover(tuxwarp_sirc_t* sirc, size_t index) {
+    if (!sirc || index >= sirc->adapter_count) return TUXWARP_ERR_INVAL;
 
     pthread_mutex_lock(&sirc->mutex);
 
-    tuxrt_transport_adapter_t* adapter = sirc->adapters[index];
+    tuxwarp_transport_adapter_t* adapter = sirc->adapters[index];
     if (!adapter) {
         pthread_mutex_unlock(&sirc->mutex);
-        return TUXRT_ERR_NOENT;
+        return TUXWARP_ERR_NOENT;
     }
 
     /* Check if adapter has activate function (multi-NIC support) */
     if (adapter->vtable && adapter->vtable->activate) {
-        tuxrt_err_t err = adapter->vtable->activate(adapter);
-        if (err == TUXRT_OK || err == TUXRT_ERR_BUSY) {
+        tuxwarp_err_t err = adapter->vtable->activate(adapter);
+        if (err == TUXWARP_OK || err == TUXWARP_ERR_BUSY) {
             sirc->failover_prepared[index] = true;
             pthread_mutex_unlock(&sirc->mutex);
-            return TUXRT_OK;
+            return TUXWARP_OK;
         }
         pthread_mutex_unlock(&sirc->mutex);
         return err;
@@ -896,12 +805,125 @@ API tuxrt_err_t tuxrt_sirc_prepare_failover(tuxrt_sirc_t* sirc, size_t index) {
     sirc->failover_prepared[index] = true;
     pthread_mutex_unlock(&sirc->mutex);
 
-    return TUXRT_OK;
+    return TUXWARP_OK;
 }
 
-API bool tuxrt_sirc_is_failover_ready(tuxrt_sirc_t* sirc, size_t index) {
+API bool tuxwarp_sirc_is_failover_ready(tuxwarp_sirc_t* sirc, size_t index) {
     if (!sirc || index >= sirc->adapter_count) return false;
 
     /* Use atomic read for lock-free hot path */
     return sirc->failover_prepared[index];
+}
+
+/* ============================================================================
+ * Fábrica de adaptadores de bus (EtherCAT / EtherTux)
+ *
+ * La capa de transporte de libtuxwarp sólo aporta los buses Ethernet
+ * deterministas; USB/UART/CAN/SPI/I2C pertenecen a libtuxrt_core. La fábrica
+ * resuelve la vtable por tipo (despacho O(1)) y publica wrappers uniformes
+ * `open/close/send/recv/flush` para consumidores FFI (Mojo) y plugins.
+ *
+ * Memoria: `calloc` sólo en `create` (fase de inicialización).
+ * WCET: cada wrapper añade comprobación de puntero + una llamada indirecta.
+ * Concurrencia: el adaptador mantiene su mutex de salud; la ruta de datos no lo
+ * toma (el driver del protocolo serializa el descriptor inmutable tras open).
+ * ============================================================================ */
+
+API const tuxwarp_transport_vtable_t* tuxwarp_transport_vtable(
+    tuxwarp_transport_type_t type) {
+    switch (type) {
+        case TUXWARP_TRANSPORT_ETHERCAT:
+            return &tuxwarp_transport_ethercat_vtable;
+        case TUXWARP_TRANSPORT_ETHERTUX:
+            return &tuxwarp_transport_ethertux_vtable;
+        default:
+            /* USB/UART/CAN/SPI/I2C: backend en libtuxrt_core. */
+            return NULL;
+    }
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_create(
+    const tuxwarp_transport_adapter_config_t* cfg,
+    tuxwarp_transport_adapter_t** out_adapter) {
+    if (!cfg || !out_adapter) return TUXWARP_ERR_INVAL;
+    *out_adapter = NULL;
+
+    const tuxwarp_transport_vtable_t* vtable = tuxwarp_transport_vtable(
+        cfg->type);
+    if (!vtable) return TUXWARP_ERR_NOSYS;
+
+    /* Fase de inicialización: única asignación dinámica permitida. */
+    tuxwarp_transport_adapter_t* adapter =
+        calloc(1, sizeof(tuxwarp_transport_adapter_t));
+    if (!adapter) return TUXWARP_ERR_NOMEM;
+
+    adapter->vtable = vtable;
+    adapter->config = *cfg;
+    adapter->impl = NULL;
+    adapter->active = false;
+    adapter->sequence = 0;
+    adapter->priority = (int8_t)cfg->priority;
+    adapter->health.cb_state = TUXWARP_CB_CLOSED;
+    pthread_mutex_init(&adapter->mutex, NULL);
+
+    *out_adapter = adapter;
+    return TUXWARP_OK;
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_open(
+    tuxwarp_transport_adapter_t* adapter) {
+    if (!adapter || !adapter->vtable || !adapter->vtable->open) {
+        return TUXWARP_ERR_INVAL;
+    }
+    if (adapter->active) return TUXWARP_OK;
+    tuxwarp_err_t err = adapter->vtable->open(adapter);
+    adapter->active = (err == TUXWARP_OK);
+    return err;
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_close(
+    tuxwarp_transport_adapter_t* adapter) {
+    if (!adapter || !adapter->vtable || !adapter->vtable->close) {
+        return TUXWARP_ERR_INVAL;
+    }
+    if (!adapter->active) return TUXWARP_OK;
+    adapter->active = false;
+    return adapter->vtable->close(adapter);
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_send(
+    tuxwarp_transport_adapter_t* adapter, const uint8_t* data, size_t len,
+    tuxwarp_timestamp_ns_t deadline) {
+    if (!adapter || !adapter->vtable || !adapter->vtable->send || !data) {
+        return TUXWARP_ERR_INVAL;
+    }
+    return adapter->vtable->send(adapter, data, len, deadline);
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_recv(
+    tuxwarp_transport_adapter_t* adapter, uint8_t* buf, size_t* len,
+    tuxwarp_timestamp_ns_t deadline) {
+    if (!adapter || !adapter->vtable || !adapter->vtable->recv || !buf ||
+        !len) {
+        return TUXWARP_ERR_INVAL;
+    }
+    return adapter->vtable->recv(adapter, buf, len, deadline);
+}
+
+API tuxwarp_err_t tuxwarp_transport_adapter_flush(
+    tuxwarp_transport_adapter_t* adapter) {
+    if (!adapter || !adapter->vtable || !adapter->vtable->flush) {
+        return TUXWARP_ERR_INVAL;
+    }
+    return adapter->vtable->flush(adapter);
+}
+
+API void tuxwarp_transport_adapter_destroy(
+    tuxwarp_transport_adapter_t* adapter) {
+    if (!adapter) return;
+    if (adapter->vtable && adapter->vtable->destroy) {
+        adapter->vtable->destroy(adapter);
+    }
+    pthread_mutex_destroy(&adapter->mutex);
+    free(adapter);
 }

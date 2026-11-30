@@ -22,6 +22,9 @@
 #define SCHED_FLAG_RECLAIM 0x01
 #endif
 
+#if TUX_PLATFORM_LINUX
+/* `struct sched_attr` y SYS_sched_setattr sólo existen en Linux. En Darwin se
+ * desactiva toda la ruta EDF (XNU no ofrece SCHED_DEADLINE). */
 static int tux_sched_setattr(pid_t pid, struct sched_attr* attr, unsigned int flags) {
 #if defined(SYS_sched_setattr)
     return (int)syscall(SYS_sched_setattr, pid, attr, flags);
@@ -31,8 +34,10 @@ static int tux_sched_setattr(pid_t pid, struct sched_attr* attr, unsigned int fl
     return -1;
 #endif
 }
+#endif /* TUX_PLATFORM_LINUX */
 
 bool sched_deadline_supported(void) {
+#if TUX_PLATFORM_LINUX
     /* Prueba de capacidad: intenta aplicar DEADLINE al hilo actual con un
      * presupuesto holgado; si el kernel lo acepta, queda soportado. */
     struct sched_attr attr;
@@ -47,6 +52,10 @@ bool sched_deadline_supported(void) {
     }
     /* EPERM (sin CAP_SYS_NICE) no implica falta de soporte del kernel. */
     return errno == EPERM || errno == EACCES;
+#else
+    /* Darwin/XNU no implementa SCHED_DEADLINE (admisión EDF). */
+    return false;
+#endif
 }
 
 status_t sched_set_deadline_current(const deadline_attr_t* attr) {
@@ -54,6 +63,7 @@ status_t sched_set_deadline_current(const deadline_attr_t* attr) {
         return ERROR_INVALID;
     }
 
+#if TUX_PLATFORM_LINUX
     struct sched_attr sa;
     memset(&sa, 0, sizeof(sa));
     sa.size = sizeof(sa);
@@ -71,6 +81,14 @@ status_t sched_set_deadline_current(const deadline_attr_t* attr) {
                                                    : ERROR_CPU;
     }
     return SUCCESS;
+#else
+    /* Darwin: sin admisión EDF. Se fija la afinidad (equivalente Mach) y se
+     * señala ERROR_NOTSUP para que el llamante degrade a SCHED_FIFO. */
+    if (attr->cpu >= 0) {
+        (void)sched_set_affinity_current(attr->cpu);
+    }
+    return ERROR_NOTSUP;
+#endif
 }
 
 status_t sched_set_fifo_current(int priority) {

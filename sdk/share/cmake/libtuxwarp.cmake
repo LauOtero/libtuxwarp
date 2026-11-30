@@ -3,8 +3,7 @@
 # =============================================================================
 # Localiza el SDK pre-compilado (include/ + lib/linux-<arch>/) y define el
 # target importado `libtuxwarp::libtuxwarp`. Se carga con `include(libtuxwarp)`
-# tras añadir este directorio a CMAKE_MODULE_PATH, igual que el patrón del
-# proyecto con TuxRTProvider.cmake.
+# tras añadir este directorio a CMAKE_MODULE_PATH.
 #
 # Uso (consumidor):
 #   list(APPEND CMAKE_MODULE_PATH "${SDK_ROOT}/share/cmake")
@@ -13,9 +12,6 @@
 #
 # Si se desea `find_package(libtuxwarp)`, copie/renombre este archivo a
 # `Findlibtuxwarp.cmake` en un directorio de CMAKE_MODULE_PATH.
-#
-# El contrato de proveedor dinámico (dlopen) vive en TuxRTProvider.cmake, en
-# este mismo directorio.
 # =============================================================================
 
 if(TARGET libtuxwarp::libtuxwarp)

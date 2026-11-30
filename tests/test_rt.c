@@ -100,7 +100,26 @@ static void test_watchdog(void) {
                 "zero timeout should be rejected");
 
     watchdog_destroy(&wd);
-    /* Información del watchdog de hardware: solo se informa, no se exige. */
+}
+
+static void test_watchdog_hw(void) {
+    printf("\nRunning hardware watchdog API tests (RS-4)...\n");
+
+    /* Contrato de error: los caminos de fallo NO deben armar el hardware. */
+    TEST_ASSERT(watchdog_hw_open(NULL, 1000000000ULL) == ERROR_INVALID,
+                "watchdog_hw_open(NULL) should be rejected");
+
+    watchdog_hw_t wd = { .fd = -1, .timeout_s = 0, .armed = false };
+    TEST_ASSERT(watchdog_hw_open(&wd, 0) == ERROR_INVALID,
+                "zero timeout should be rejected");
+    TEST_ASSERT(watchdog_hw_pet(&wd) == ERROR_STATE,
+                "pet on a closed watchdog should be ERROR_STATE");
+    TEST_ASSERT(watchdog_hw_close(NULL, false) == ERROR_INVALID,
+                "watchdog_hw_close(NULL) should be rejected");
+
+    /* No se arma /dev/watchdog aquí: con CONFIG_WATCHDOG_NOWAYOUT la "magic
+     * close" se ignora y el cierre provocaría un reinicio de la máquina. En CI
+     * solo se informa de la disponibilidad del dispositivo. */
     printf("  hardware watchdog available: %s\n",
            watchdog_hw_available() ? "yes" : "no");
 }
@@ -155,6 +174,7 @@ int main(void) {
 
     test_histogram();
     test_watchdog();
+    test_watchdog_hw();
     test_tick();
     test_sched_probe();
 

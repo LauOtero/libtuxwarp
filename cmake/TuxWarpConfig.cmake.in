@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+# Paquete CMake del proveedor de red de TuxedoRT.
+# Permite a los consumidores del ecosistema (Mojo FFI, wrappers Python,
+# plugins KPLUG) hacer:  find_package(TuxWarp REQUIRED)  y enlazar TuxWarp::libtuxwarp.
+
+include("${CMAKE_CURRENT_LIST_DIR}/TuxWarpTargets.cmake")
+
+check_required_components(TuxWarp)

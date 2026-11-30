@@ -1,9 +1,18 @@
+# =============================================================================
+# libtuxwarp — Biblioteca compartida C11 de red determinista (EtherCAT + EtherTux)
+#
+# ABI C estable: SONAME libtuxwarp.so.0, versión 0.1.0 (ABI numérico 0x000100).
+# Biblioteca autocontenida: no enlaza ni depende de ninguna librería core.
+#
+# Sin dependencias de terceros: sólo Threads, libm y libdl.
+# =============================================================================
 cmake_minimum_required(VERSION 3.16)
 project(libtuxwarp VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# --- Opciones ----------------------------------------------------------------
 option(BUILD_TESTS     "Build test suite" ON)
 option(BUILD_BENCHMARK "Build benchmark executable" ON)
 option(BUILD_TOOLS     "Install helper tools" ON)
@@ -17,47 +26,36 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     add_compile_definitions(DEBUG)
 endif()
 
-# glibc extensions (CPU_ZERO/CPU_SET, sched_setcpu, thread affinity, memfd)
-
 find_package(Threads REQUIRED)
 
-# --- SIMD detection ---------------------------------------------------------
-# Las pruebas AVX-512/AVX2 se compilan *y ejecutan* para detectar correctamente
-# la capacidad del host (p. ej. Zen2 tiene AVX2 sin AVX-512) y evitar SIGILL.
-include(CheckCSourceCompiles)
-include(CheckCSourceRuns)
-
-if(NOT CMAKE_CROSSCOMPILING)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-
-        set(CMAKE_REQUIRED_FLAGS "-mavx512f")
-        check_c_source_runs("
-            #include <immintrin.h>
-            int main(void) {
-                __m512i a = _mm512_set1_epi32(7);
-                __m512i b = _mm512_add_epi32(a, a);
-                int buf[16];
-                _mm512_storeu_si512((void*)buf, b);
-                return buf[0] == 14 ? 0 : 1;
-            }
-        " HAVE_AVX512)
-        set(CMAKE_REQUIRED_FLAGS)
-
-        set(CMAKE_REQUIRED_FLAGS "-mavx2")
-        check_c_source_runs("
-            #include <immintrin.h>
-            int main(void) {
-                __m256i a = _mm256_set1_epi32(7);
-                __m256i b = _mm256_add_epi32(a, a);
-                int buf[8];
-                _mm256_storeu_si256((__m256i*)buf, b);
-                return buf[0] == 14 ? 0 : 1;
-            }
-        " HAVE_AVX2)
-        set(CMAKE_REQUIRED_FLAGS)
-    endif()
+# --- Diagnóstico estricto (regla del proyecto: -Wall -Wextra -Werror -Wpedantic)
+# Se silencian dos avisos que describen andamiaje legítimo y no defectos:
+#   -Wno-unused-function : helpers SIMD/ECC (Berlekamp-Massey, Chien, kernels)
+#                          que no se invocan en todas las rutas de compilación.
+#   -Wno-unused-parameter: firmas de callback ABI que describen una interfaz
+#                          completa aunque alguna implementación no use todos
+#                          sus argumentos.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(-Wall -Wextra -Wpedantic -Werror
+                        -Wno-unused-function -Wno-unused-parameter)
 endif()
 
+# --- Detección SIMD ----------------------------------------------------------
+# IMPORTANTE: NO se derivan flags ISA del host de compilación. El binario base
+# es PORTABLE (x86-64 baseline SSE2, AArch64 baseline NEON, RV64 baseline GC) y
+# las rutas aceleradas se seleccionan EN TIEMPO DE EJECUCIÓN mediante dispatch
+# congelado en hwaccel_init()/simd_init(), aislando cada ISA en funciones con
+# __attribute__((target(...))). La MISMA .so funciona en cualquier CPU de la
+# arquitectura, con o sin AVX-512/PMULL/Zbc, sin riesgo de SIGILL.
+#
+# Motivo del cambio: check_c_source_runs() ejecutaba binarios propios en el host
+# de build y aplicaba -mavx2/-mavx512f a TODA la librería, atando el binario a
+# la CPU del build y perdiendo aceleración si el host era más débil.
+# Ver docs/ACELERACION_HARDWARE_HAL.md (diseño de la capa runtime-dispatched).
+include(CheckCSourceCompiles)
+
+# NEON es obligatorio en AArch64 (baseline); la comprobación es informativa y
+# segura en cross-compilación (sólo compila, no ejecuta).
 check_c_source_compiles("
     #if defined(__aarch64__)
     #include <arm_neon.h>
@@ -77,28 +75,23 @@ check_c_source_compiles("
     #endif
 " HAVE_SVE)
 
-# --- Fuentes y cabeceras ----------------------------------------------------
-set(PUBLIC_HEADERS
-    include/libtuxwarp/libtuxwarp.h
-    include/libtuxwarp/abi.h
-    include/libtuxwarp/ring.h
-    include/libtuxwarp/mpmc.h
-    include/libtuxwarp/bounded.h
-    include/libtuxwarp/simd.h
-    include/libtuxwarp/mem.h
-    include/libtuxwarp/kernel.h
-    include/libtuxwarp/tuxwarp_sched.h
-    include/libtuxwarp/rt.h
-    include/libtuxwarp/resilience.h
-    include/libtuxwarp/obs.h
-    include/libtuxwarp/tuxrt.h
-    include/libtuxwarp/ethercat.h
-    include/libtuxwarp/ethertux.h
-    include/libtuxwarp/hwaccel.h
-    include/libtuxwarp/protocol.h
-    include/libtuxwarp/transport.h
-)
+# --- Cabeceras e include dirs ------------------------------------------------
+# Los headers están categorizados en subcarpetas de include/. Los fuentes usan
+# includes planos (p. ej. "ring.h", "libtuxwarp.h") y algunos prefijados
+# ("api/abi.h", "concurrency/obs.h"), por lo que se añaden include/ y todas sus
+# subcarpetas de primer nivel.
+set(TUXWARP_INCLUDE_SUBDIRS api concurrency hardware libtuxwarp memory platform protocols simd)
 
+set(TUXWARP_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
+foreach(_sub ${TUXWARP_INCLUDE_SUBDIRS})
+    list(APPEND TUXWARP_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include/${_sub})
+endforeach()
+
+# Cabeceras de la API pública (para instalación e IDE).
+file(GLOB_RECURSE PUBLIC_HEADERS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h)
+
+# --- Fuentes -----------------------------------------------------------------
 set(SOURCES
     # Runtime core: eventos, memoria, planificación RT, resiliencia, observabilidad
     src/core/core.c
@@ -107,9 +100,20 @@ set(SOURCES
     src/core/rt.c
     src/core/resilience.c
     src/core/obs.c
-    # Plataforma: detección y validación del kernel
+    # Plataforma: abstracción de SO + detección y validación del kernel + sondeo de red
+    src/platform/tux_platform.c
     src/platform/kernel.c
     src/platform/net_probe.c
+    # Capa unificada de acceso al kernel (DPDK/UIO -> AF_XDP -> AF_PACKET | BPF)
+    src/platform/net_backend.c
+    src/platform/net_backend_dpdk.c
+    src/platform/net_backend_bpf.c
+    # Cliente del daemon tuxrtd (configuración dinámica de máximo rendimiento)
+    src/platform/tuxrtd_client.c
+    # HAL de hardware específico: afinidad de IRQ/SMI, seguridad RT y reloj rápido
+    src/hardware/irq.c
+    src/hardware/power.c
+    src/hardware/fastclock.c
     # HAL de aceleración por hardware (CRC-32C, GF(2^8), Reed-Solomon)
     src/hwaccel/hwaccel.c
     # Adaptador de transporte (USB, UART, CAN, Ethernet, SPI, I2C, EtherCAT, EtherTux)
@@ -118,7 +122,7 @@ set(SOURCES
     src/transport/transport_ethertux.c
     # Selección de protocolo de red (EtherCAT / EtherTux)
     src/protocols/protocol.c
-    # SIMD genérico, puente con libtuxrt_core y benchmark
+    # SIMD genérico, puente de eventos y benchmark
     src/simd/simd.c
     src/integration/bridge.c
     src/benchmark/benchmark.c
@@ -152,8 +156,8 @@ if(BUILD_PROTOCOLS)
     )
 endif()
 
-# --- Biblioteca compartida (ABI C estable, coexistencia con libtuxrt_core) ---
-add_library(libtuxwarp SHARED ${SOURCES} ${PUBLIC_HEADERS})
+# --- Biblioteca compartida (ABI C estable y autocontenida) ---
+add_library(libtuxwarp SHARED ${SOURCES})
 
 set_target_properties(libtuxwarp PROPERTIES
     VERSION   ${PROJECT_VERSION}
@@ -165,80 +169,19 @@ set_target_properties(libtuxwarp PROPERTIES
 
 target_compile_definitions(libtuxwarp PRIVATE BUILDING _GNU_SOURCE)
 
-target_include_directories(libtuxwarp PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/libtuxwarp>
-    $<INSTALL_INTERFACE:include/libtuxwarp>
-)
+foreach(_dir ${TUXWARP_INCLUDE_DIRS})
+    target_include_directories(libtuxwarp PUBLIC $<BUILD_INTERFACE:${_dir}>)
+endforeach()
+target_include_directories(libtuxwarp PUBLIC $<INSTALL_INTERFACE:include>)
 
-# --- Enlace universal de proveedores (TuxRT Provider ABI) -------------------
-# libtuxwarp se publica como PROVEEDOR del ecosistema exportando el símbolo
-# descriptor `tuxrt_provider_descriptor`. La dependencia es UNIDIRECCIONAL
-# (consumidor -> proveedor): libtuxrt_core lo descubre con dlopen. libtuxwarp NO
-# enlaza ni conoce a libtuxrt_core.
-#
-# `TuxRTProvider.cmake` es un módulo reutilizable por cualquier proyecto; se
-# localiza por `TUXRT_PROVIDER_MODULE_DIR` o, por defecto, en el proyecto
-# hermano TuxedoRT-Mojo.
-set(TUXRT_PROVIDER_MODULE_DIR "" CACHE PATH
-    "Directorio con TuxRTProvider.cmake (contrato de proveedor TuxRT)")
-
-# El módulo vive en el proyecto anfitrión. Se resuelve partiendo del directorio
-# REAL del proyecto (sin '..' ni enlaces) para que include() funcione también en
-# montajes anidados, donde '..' no se resuelve de forma consistente.
-set(_tuxrt_module "")
-if(TUXRT_PROVIDER_MODULE_DIR)
-    if(EXISTS "${TUXRT_PROVIDER_MODULE_DIR}/TuxRTProvider.cmake")
-        set(_tuxrt_module "${TUXRT_PROVIDER_MODULE_DIR}/TuxRTProvider.cmake")
-    endif()
-endif()
-
-if(NOT _tuxrt_module)
-    get_filename_component(_src_real "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
-    get_filename_component(_src_parent "${_src_real}" DIRECTORY)
-    file(GLOB _tuxrt_candidates
-         "${_src_parent}/TuxedoRT-Mojo/cmake/TuxRTProvider.cmake"
-         "${_src_parent}/cmake/TuxRTProvider.cmake"
-         "${_src_parent}/*/cmake/TuxRTProvider.cmake")
-    if(_tuxrt_candidates)
-        list(GET _tuxrt_candidates 0 _tuxrt_module)
-    endif()
-endif()
-
-if(_tuxrt_module)
-    get_filename_component(_tuxrt_dir "${_tuxrt_module}" DIRECTORY)
-    set(TUXRT_PROVIDER_MODULE_DIR "${_tuxrt_dir}" CACHE PATH
-        "Directorio con TuxRTProvider.cmake (contrato de proveedor TuxRT)" FORCE)
-    include("${_tuxrt_module}")
-endif()
-
-if(COMMAND tuxrt_provide)
-    tuxrt_provide(libtuxwarp
-        NAME         "libtuxwarp"
-        VERSION      "${PROJECT_VERSION}"
-        CAPABILITIES "ethercat,ethertux,rt-scheduler,recovery,observability,simd,lockfree")
-else()
-    message(STATUS "libtuxwarp: TuxRTProvider.cmake no encontrado; descriptor de "
-                   "proveedor omitido (defina -DTUXRT_PROVIDER_MODULE_DIR=<dir>)")
-endif()
-
-if(NOT CMAKE_CROSSCOMPILING)
-    if(HAVE_SVE)
-        target_compile_definitions(libtuxwarp PRIVATE SIMD_SVE)
-    endif()
-endif()
-
+# --- SIMD / hugepages / NATIVE / LTO ----------------------------------------
+# Dispatch en tiempo de ejecución: el binario se compila con la ISA BASE de la
+# arquitectura y cada ruta acelerada se aísla en funciones con target attribute
+# (ver src/hwaccel/hwaccel.c y src/simd/simd.c). Por eso NO se aplican aquí
+# -mavx2/-mavx512f ni defines de ISA específicos del host: eso ataría la .so a
+# la CPU del build. SIMD_ENABLED sólo habilita la capa de dispatch runtime.
 if(USE_SIMD)
     target_compile_definitions(libtuxwarp PRIVATE SIMD_ENABLED)
-
-    if(HAVE_AVX512)
-        target_compile_options(libtuxwarp PRIVATE -mavx512f -mavx512dq -mavx512bw)
-        target_compile_definitions(libtuxwarp PRIVATE SIMD_AVX512)
-    elseif(HAVE_AVX2)
-        target_compile_options(libtuxwarp PRIVATE -mavx2)
-        target_compile_definitions(libtuxwarp PRIVATE SIMD_AVX2)
-    elseif(HAVE_NEON)
-        target_compile_definitions(libtuxwarp PRIVATE SIMD_NEON)
-    endif()
 endif()
 
 if(USE_HUGEPAGES)
@@ -253,82 +196,182 @@ if(ENABLE_NATIVE)
     endif()
 endif()
 
+set(TUXWARP_LTO_OK FALSE)
 if(ENABLE_LTO)
     include(CheckIPOSupported)
-    check_ipo_supported(RESULT IPO_OK OUTPUT IPO_MSG)
-    if(IPO_OK)
+    check_ipo_supported(RESULT TUXWARP_IPO_RESULT OUTPUT TUXWARP_IPO_MSG)
+    if(TUXWARP_IPO_RESULT)
+        set(TUXWARP_LTO_OK TRUE)
         set_property(TARGET libtuxwarp PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     else()
-        message(STATUS "libtuxwarp: LTO no disponible (${IPO_MSG})")
+        message(STATUS "libtuxwarp: LTO no disponible (${TUXWARP_IPO_MSG})")
     endif()
 endif()
 
 target_link_libraries(libtuxwarp PUBLIC Threads::Threads m ${CMAKE_DL_LIBS})
 
-# --- Benchmark executable ---------------------------------------------------
+# --- Enlace: eliminar la frontera PLT INTRA-biblioteca -----------------------
+# Las rutas de datapath (EtherCAT/EtherTux) invocan simd_memcpy/simd_batch_zero,
+# crc32_raw, ... definidas en la MISMA .so. Al tener visibilidad "default" (son
+# API pública), el enlace por defecto las resuelve vía PLT —un salto extra por
+# llamada para permitir interposición—, lo que domina el coste en copias
+# pequeñas. -fno-semantic-interposition (compilación) + -Bsymbolic-functions
+# (enlace) atan esas referencias a la definición LOCAL: la frontera PLT
+# desaparece de las rutas calientes y el compilador puede incluso alinearlas
+# (LTO). La ABI y la API exportada NO cambian: los consumidores externos siguen
+# resolviendo los símbolos por PLT con normalidad.
+# En Mach-O (Apple) el namespace de dos niveles ya impide la interposición y
+# clang no acepta -fno-semantic-interposition, por lo que se omite en APPLE.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND NOT APPLE)
+    target_compile_options(libtuxwarp PRIVATE -fno-semantic-interposition)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_options(libtuxwarp PRIVATE -Wl,-Bsymbolic-functions)
+endif()
+
+# --- Ejecutable de benchmark -------------------------------------------------
 if(BUILD_BENCHMARK)
     add_executable(bench tools/benchmark.c)
     target_link_libraries(bench PRIVATE libtuxwarp)
-    if(ENABLE_LTO AND IPO_OK)
+    set_target_properties(bench PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bench)
+    if(TUXWARP_LTO_OK)
         set_property(TARGET bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     endif()
 endif()
 
-# --- Test suite -------------------------------------------------------------
+# --- Suites de test ----------------------------------------------------------
 if(BUILD_TESTS)
     enable_testing()
-
-    set(TEST_SOURCES
-        tests/test_core.c
-        tests/test_lockfree.c
-        tests/test_rt.c
-        tests/test_resilience.c
-        tests/test_integration.c
-        tests/test_network.c
-        tests/test_hwaccel.c
-        tests/test_ethertux.c
-        tests/test_ethertux_v010.c
-        tests/test_aalid.c
-        tests/test_multi_nic.c
-    )
 
     set(TEST_NAMES
         test_core test_lockfree test_rt test_resilience test_integration
         test_network test_hwaccel test_ethertux test_ethertux_v010
-        test_aalid test_multi_nic
+        test_aalid test_multi_nic test_tuxrtd
     )
 
-    list(LENGTH TEST_SOURCES _n)
-    set(_i 0)
-    foreach(_src ${TEST_SOURCES})
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
-            list(GET TEST_NAMES ${_i} _tname)
-            add_executable(${_tname} ${_src})
+    foreach(_tname ${TEST_NAMES})
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_tname}.c")
+            add_executable(${_tname} tests/${_tname}.c)
             target_link_libraries(${_tname} PRIVATE libtuxwarp)
+            set_target_properties(${_tname} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
             add_test(NAME ${_tname} COMMAND ${_tname})
         endif()
-        math(EXPR _i "${_i} + 1")
     endforeach()
 endif()
 
-# --- Instalación ------------------------------------------------------------
+# --- Arquitectura de empaquetado --------------------------------------------
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    set(TUXWARP_PKG_ARCH   "aarch64")
+    set(TUXWARP_DEB_ARCH   "arm64")
+    set(TUXWARP_RPM_ARCH   "aarch64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64|RISCV64")
+    set(TUXWARP_PKG_ARCH   "riscv64")
+    set(TUXWARP_DEB_ARCH   "riscv64")
+    set(TUXWARP_RPM_ARCH   "riscv64")
+else()
+    set(TUXWARP_PKG_ARCH   "x86_64")
+    set(TUXWARP_DEB_ARCH   "amd64")
+    set(TUXWARP_RPM_ARCH   "x86_64")
+endif()
+
+# --- Instalación -------------------------------------------------------------
 install(TARGETS libtuxwarp
+    EXPORT TuxWarpTargets
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
+    INCLUDES DESTINATION include
 )
 
-install(FILES ${PUBLIC_HEADERS}
-    DESTINATION include/libtuxwarp
-)
+# Cabeceras públicas: se preserva la estructura de subcarpetas de include/.
+install(DIRECTORY include/ DESTINATION include)
 
-install(DIRECTORY cmake/
-    DESTINATION share/libtuxwarp/cmake
-)
+# Exportación de targets + paquete CMake para consumidores: find_package(TuxWarp).
+install(EXPORT TuxWarpTargets
+    FILE TuxWarpTargets.cmake
+    NAMESPACE TuxWarp::
+    DESTINATION lib/cmake/TuxWarp)
 
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/TuxWarpConfig.cmake.in
+    ${CMAKE_BINARY_DIR}/generated/TuxWarpConfig.cmake
+    INSTALL_DESTINATION lib/cmake/TuxWarp)
+write_basic_package_version_file(
+    ${CMAKE_BINARY_DIR}/generated/TuxWarpConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+install(FILES
+    ${CMAKE_BINARY_DIR}/generated/TuxWarpConfig.cmake
+    ${CMAKE_BINARY_DIR}/generated/TuxWarpConfigVersion.cmake
+    DESTINATION lib/cmake/TuxWarp)
+
+# pkg-config: permite `pkg-config --cflags --libs libtuxwarp`.
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/libtuxwarp.pc.in
+    ${CMAKE_BINARY_DIR}/generated/libtuxwarp.pc
+    @ONLY)
+install(FILES ${CMAKE_BINARY_DIR}/generated/libtuxwarp.pc
+    DESTINATION lib/pkgconfig)
+
+# Módulos CMake (toolchains, plantillas de empaquetado).
+install(DIRECTORY cmake/ DESTINATION share/libtuxwarp/cmake)
+
+# Scripts de build/test y ejemplos de integración (Mojo).
 if(BUILD_TOOLS)
     install(DIRECTORY scripts/
         DESTINATION share/libtuxwarp/scripts
-        USE_SOURCE_PERMISSIONS
-    )
+        USE_SOURCE_PERMISSIONS)
+endif()
+install(DIRECTORY examples/mojo/
+    DESTINATION share/libtuxwarp/examples/mojo)
+
+# --- Empaquetado (CPack) -----------------------------------------------------
+set(CPACK_PACKAGE_NAME "libtuxwarp")
+set(CPACK_PACKAGE_VENDOR "TuxedoRT")
+set(CPACK_PACKAGE_CONTACT "TuxedoRT <dev@tuxedort.local>")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Proveedor de red determinista (EtherCAT + EtherTux) del ecosistema TuxedoRT")
+set(CPACK_PACKAGE_FILE_NAME
+    "libtuxwarp-${PROJECT_VERSION}-${TUXWARP_PKG_ARCH}")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
+set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${TUXWARP_DEB_ARCH}")
+set(CPACK_RPM_PACKAGE_REQUIRES "glibc")
+set(CPACK_RPM_PACKAGE_ARCHITECTURE "${TUXWARP_RPM_ARCH}")
+set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+set(CPACK_GENERATOR "TGZ")
+find_program(TUXWARP_DPKG_DEB dpkg-deb)
+if(TUXWARP_DPKG_DEB)
+    list(APPEND CPACK_GENERATOR DEB)
+endif()
+find_program(TUXWARP_RPMBUILD rpmbuild)
+if(TUXWARP_RPMBUILD)
+    list(APPEND CPACK_GENERATOR RPM)
+endif()
+set(CPACK_PACKAGE_DIRECTORY "${CMAKE_BINARY_DIR}/packages")
+include(CPack)
+
+# PKGBUILD para Arch Linux / CachyOS / Manjaro / EndeavourOS.
+set(TUXWARP_ARCH_BUILD_DIR "${CMAKE_BINARY_DIR}")
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/package/PKGBUILD.in
+    ${CMAKE_BINARY_DIR}/PKGBUILD
+    @ONLY)
+
+# --- Targets auxiliares ------------------------------------------------------
+add_custom_target(format_warp
+    COMMAND clang-format -i ${SOURCES}
+    COMMENT "Formateando fuentes de libtuxwarp"
+    VERBATIM)
+
+find_program(CLANG_TIDY clang-tidy)
+if(CLANG_TIDY)
+    add_custom_target(tidy_warp
+        COMMAND ${CLANG_TIDY} -p ${CMAKE_BINARY_DIR} ${SOURCES}
+        COMMENT "Ejecutando clang-tidy sobre libtuxwarp"
+        VERBATIM)
 endif()
