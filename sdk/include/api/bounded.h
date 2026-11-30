@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #if defined(__x86_64__) || defined(__i386__)
   #include <emmintrin.h>

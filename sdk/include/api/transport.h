@@ -13,10 +13,10 @@
 #ifndef TRANSPORT_H
 #define TRANSPORT_H
 
-#include "abi.h"
-#include "libtuxwarp.h"
-#include "ethertux.h"
-#include "ethercat.h"
+#include "api/abi.h"
+#include "libtuxwarp/libtuxwarp.h"
+#include "protocols/ethertux.h"
+#include "protocols/ethercat.h"
 
 #include <stdint.h>
 #include <stdbool.h>

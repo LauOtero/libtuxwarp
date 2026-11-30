@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 static inline uint32_t simd_hash_fallback(const void* data, size_t size) {
     const uint32_t* ptr = (const uint32_t*)data;

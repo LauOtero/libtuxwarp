@@ -27,9 +27,9 @@
 #ifndef ETHERTUX_H
 #define ETHERTUX_H
 
-#include "abi.h"
-#include "libtuxwarp.h"
-#include "hwaccel.h"
+#include "api/abi.h"
+#include "libtuxwarp/libtuxwarp.h"
+#include "hardware/hwaccel.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -749,7 +749,7 @@ typedef struct {
 } et_master_stats_t;
 
 /* ------------------------------------------------------------------
-/* Modo de operación EtherTux (Master/Slave)
+ * Modo de operación EtherTux (Master/Slave)
  * ------------------------------------------------------------------ */
 
 #define ET_OP_SLAVE  0u

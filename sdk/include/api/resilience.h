@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #ifdef __cplusplus
 extern "C" {

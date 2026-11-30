@@ -1,7 +1,7 @@
 #ifndef TUXWARDSCHED_H
 #define TUXWARDSCHED_H
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -14,8 +14,8 @@
 #include <string.h>
 #include <time.h>
 
-/* abi.h define API, VERSION_STRING, etc. */
-#include "abi.h"
+/* ABI define API, VERSION_STRING, etc. */
+#include "api/abi.h"
 
 /* Definiciones de tipos básicos que deben estar antes de <sched.h> para evitar
  * errores de tipo desconocido cuando tuxwarp_sched.h incluye libtuxwarp.h */
@@ -44,7 +44,10 @@ typedef enum {
     MODE_THROUGHPUT,
     MODE_JITTER,
     MODE_STRESS,
-    MODE_WCET
+    MODE_WCET,
+    MODE_IRQ_SMI,      /* IRQ affinity, SMI detection, DRAM refresh */
+    MODE_AF_XDP,       /* AF_XDP zero-copy TX path */
+    MODE_EVENTCOUNT,   /* Event ring/queue with spin-wait */
 } benchmark_mode_t;
 
 typedef enum {
@@ -113,6 +116,8 @@ typedef struct CACHE_ALIGNED {
     uint64_t p50_ns;
     uint64_t p99_ns;
     uint64_t p999_ns;
+    /* Cola extrema (0.01 %): caracteriza el peor caso del modo WCET formal. */
+    uint64_t p9999_ns;
     /* Muestras que superan el objetivo de 10 µs (cola del histograma). */
     uint64_t latency_spikes;
 } metrics_t;
@@ -142,6 +147,10 @@ typedef struct {
     uint32_t rt_priority;          /* RT-1/RT-8: prioridad SCHED_FIFO (0 = auto) */
     uint64_t deadline_runtime_ns;  /* RT-1: presupuesto de ejecución */
     uint64_t deadline_period_ns;   /* RT-1: periodo */
+
+    /* --- Optimizaciones eventcount para cargas cíclicas (TDMA) --- */
+    uint64_t cycle_period_ns;      /* Período del superframe TDMA (ej: 1ms = 1000000) */
+    uint64_t spin_guard_ns;        /* Ventana de guarda antes del evento (ej: 15000 = 15µs) */
 } config_t;
 
 typedef struct ring ring_t;
@@ -171,5 +180,49 @@ API uint32_t    abi_version(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* ============================================================================
+ * INCLUDES DE MÓDULOS — Paraguas (umbrella header) para acceso completo a la API
+ * ============================================================================
+ *
+ * Tras incluir este header, el usuario tiene acceso a la funcionalidad principal:
+ *   - Protocolos: EtherCAT (ethercat.h), EtherTux (ethertux.h), selección (protocol.h)
+ *   - Hardware: aceleración (hwaccel.h), IRQ/SMI (irq.h), energía (power.h), kernel (kernel.h)
+ *   - Concurrency: ring SPSC (ring.h), MPMC (mpmc.h), bounded (bounded.h), sched (tuxwarp_sched.h), obs (obs.h)
+ *   - Memoria: pools (mem.h)
+ *   - SIMD: memcpy/hash vectorizado (simd.h)
+ *   - API avanzada: RT (rt.h), resiliencia (resilience.h)
+ *
+ * NOTA: Los módulos `transport.h` y `tuxrt.h` tienen dependencias circulares
+ * con otros headers y NO se incluyen aquí. Inclúyalos directamente si los necesita:
+ *   #include <libtuxwarp/api/transport.h>
+ *   #include <libtuxwarp/api/tuxrt.h>
+ *
+ * Orden: headers base primero, luego los que dependen de tipos definidos arriba.
+ * Los include guards en cada módulo evitan inclusiones circulares.
+ */
+
+#include "hardware/hwaccel.h"
+#include "hardware/irq.h"
+#include "hardware/power.h"
+#include "hardware/kernel.h"
+#include "hardware/fastclock.h"
+
+#include "concurrency/ring.h"
+#include "concurrency/mpmc.h"
+#include "concurrency/obs.h"
+#include "concurrency/tuxwarp_sched.h"
+
+#include "memory/mem.h"
+
+#include "simd/simd.h"
+
+#include "protocols/protocol.h"
+#include "protocols/ethercat.h"
+#include "protocols/ethertux.h"
+
+#include "api/rt.h"
+#include "api/resilience.h"
+#include "api/bounded.h"
 
 #endif

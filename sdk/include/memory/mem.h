@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 typedef struct mem_pool mem_pool_t;
 

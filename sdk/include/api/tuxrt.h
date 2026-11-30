@@ -24,8 +24,8 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-#include "libtuxwarp.h"
-#include "obs.h"
+#include "libtuxwarp/libtuxwarp.h"
+#include "concurrency/obs.h"
 
 #ifdef __cplusplus
 extern "C" {

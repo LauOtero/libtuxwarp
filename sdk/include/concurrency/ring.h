@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-#include "abi.h"
+#include "api/abi.h"
 
 #define RING_CAPACITY 4096
 #define RING_MASK (RING_CAPACITY - 1)
@@ -72,6 +72,68 @@ static inline void* ring_pop(ring_t* ring) {
     void* item = ring->buffer[tail & RING_MASK];
     atomic_store_explicit(&ring->tail, tail + 1u, memory_order_release);
     return item;
+}
+
+/*
+ * Variantes por lotes (SPSC). Amortizan el coste del `release` y del `acquire`
+ * sobre una única línea de control: se reserva el hueco, se copian N punteros y
+ * se publica el avance con UN solo store-release (en lugar de uno por elemento).
+ *
+ * Efecto: reduce los fences por elemento y el rebote de la línea `head`/`tail`,
+ * elevando el throughput en productores/consumidores que ya vienen con lotes
+ * (típico en RX/TX de NIC y en drenaje de colas temporizadas).
+ *
+ * Precondiciones (igual que el SPSC base):
+ *   - `ring_push_batch` lo invoca UN ÚNICO productor.
+ *   - `ring_pop_batch`  lo invoca UN ÚNICO consumidor.
+ *   - `items`/`out` apuntan a al menos `n`/`max` elementos (no NULL).
+ *
+ * WCET: O(k) con k <= capacidad, un solo store-release; sin bucles ilimitados.
+ */
+
+/* Empuja hasta `n` punteros. Devuelve cuántos se aceptaron (0 si lleno). */
+static inline uint32_t ring_push_batch(ring_t* ring, void* const* items, uint32_t n) {
+    if (items == NULL || n == 0u) {
+        return 0u;
+    }
+    const uint32_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    const uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    const uint32_t used = head - tail;
+    const uint32_t free_slots = (uint32_t)RING_CAPACITY - used;
+    const uint32_t k = (n < free_slots) ? n : free_slots;
+
+    if (k > 0u) {
+        ring_prefetch(&ring->buffer[(head + 1u) & RING_MASK]);
+    }
+    for (uint32_t i = 0u; i < k; i++) {
+        ring->buffer[(head + i) & RING_MASK] = items[i];
+    }
+    if (k > 0u) {
+        atomic_store_explicit(&ring->head, head + k, memory_order_release);
+    }
+    return k;
+}
+
+/* Extrae hasta `max` punteros en `out`. Devuelve cuántos se extrajeron. */
+static inline uint32_t ring_pop_batch(ring_t* ring, void** out, uint32_t max) {
+    if (out == NULL || max == 0u) {
+        return 0u;
+    }
+    const uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    const uint32_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    const uint32_t avail = head - tail;
+    const uint32_t k = (max < avail) ? max : avail;
+
+    if (k > 0u) {
+        ring_prefetch(&ring->buffer[(tail + 1u) & RING_MASK]);
+    }
+    for (uint32_t i = 0u; i < k; i++) {
+        out[i] = ring->buffer[(tail + i) & RING_MASK];
+    }
+    if (k > 0u) {
+        atomic_store_explicit(&ring->tail, tail + k, memory_order_release);
+    }
+    return k;
 }
 
 /* Instantánea aproximada (los índices avanzan por separado). */

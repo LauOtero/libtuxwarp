@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-#include "libtuxwarp.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,6 +63,34 @@ API uint64_t           watchdog_elapsed_ns(const watchdog_t* wd);
 API void               watchdog_destroy(watchdog_t* wd);
 /* ¿Existe /dev/watchdog accesible? (no se abre para no armar el temporizador). */
 API bool               watchdog_hw_available(void);
+
+/* --- Watchdog de hardware (/dev/watchdog) ---------------------------------
+ *
+ * Cierra el lazo de resiliencia que el heartbeat en proceso no cubre: si el
+ * proceso (o el propio kernel) se cuelga, el hardware reinicia el sistema de
+ * forma determinista al vencer `timeout_s`.
+ *
+ * Semántica:
+ *   · Tras `watchdog_hw_open()`, el temporizador queda ARMADO: hay que llamar a
+ *     `watchdog_hw_pet()` antes de `timeout_ns` o el SoC se reinicia.
+ *   · `watchdog_hw_close(disarm=true)` intenta la "magic close" ('V'). Con un
+ *     kernel compilado con CONFIG_WATCHDOG_NOWAYOUT la magic close se ignora y
+ *     el reinicio es inevitable al cerrar (comportamiento de seguridad).
+ *   · Requiere CAP_SYS_ADMIN/root y un driver de watchdog cargado.
+ *
+ * WCET: `watchdog_hw_pet()` es una escritura de 1 byte (syscall `write`),
+ * ~0.5-2 µs. Debe invocarse desde el hilo de control/supervisión, NUNCA en el
+ * bucle de datos de alta frecuencia.
+ */
+typedef struct {
+    int      fd;         /* fd de /dev/watchdog, -1 si no está abierto */
+    uint32_t timeout_s;  /* timeout efectivo en segundos (redondeado arriba) */
+    bool     armed;      /* true mientras el hardware esté armado */
+} watchdog_hw_t;
+
+API status_t watchdog_hw_open(watchdog_hw_t* wd, uint64_t timeout_ns);
+API status_t watchdog_hw_pet(watchdog_hw_t* wd);
+API status_t watchdog_hw_close(watchdog_hw_t* wd, bool disarm);
 
 /* ---------------------------------------------------------------- RT-8 --- */
 

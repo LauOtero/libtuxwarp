@@ -28,8 +28,8 @@
 #ifndef ETHERCAT_H
 #define ETHERCAT_H
 
-#include "abi.h"
-#include "libtuxwarp.h"
+#include "api/abi.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #include <stdint.h>
 #include <stdbool.h>

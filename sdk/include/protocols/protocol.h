@@ -16,8 +16,8 @@
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
-#include "abi.h"
-#include "libtuxwarp.h"
+#include "api/abi.h"
+#include "libtuxwarp/libtuxwarp.h"
 
 #ifdef __cplusplus
 extern "C" {
