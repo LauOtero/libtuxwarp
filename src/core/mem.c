@@ -244,21 +244,95 @@ void* mem_pool_alloc(mem_pool_t* pool) {
         return NULL;
     }
     void* block = NULL;
-    bool ok = bounded_pop(&pool->freeq, &block);
-    if (ok) {
-        /* I+D+i: prefetch del bloque para reducir miss de caché en primera escritura. */
-        __builtin_prefetch(block, 1, 3);
+    
+    /* Fast path: try single-consumer lock-free pop using atomic CAS.
+     * La cola bounded usa enqueue_pos (productor) y dequeue_pos (consumidor).
+     * Si dequeue_pos < enqueue_pos, hay bloques libres. */
+    uint64_t deq = atomic_load_explicit(&pool->freeq.dequeue_pos, memory_order_relaxed);
+    uint64_t enq = atomic_load_explicit(&pool->freeq.enqueue_pos, memory_order_acquire);
+    
+    if (deq < enq) {
+        /* Bloque disponible: atomically increment dequeue_pos */
+        if (atomic_compare_exchange_weak_explicit(
+                &pool->freeq.dequeue_pos, &deq, deq + 1,
+                memory_order_release, memory_order_relaxed)) {
+            /* Obtener el bloque: cell[deq & mask] */
+            bounded_cell_t* cell = &pool->freeq.cells[deq & pool->freeq.mask];
+            block = cell->data;
+            /* Marcar la celda como vacía */
+            atomic_store_explicit(&cell->sequence, deq + 1 + pool->freeq.capacity, memory_order_release);
+            __builtin_prefetch(block, 1, 3);
+        } else {
+            /* CAS falló, retry con carga fresca */
+            deq = atomic_load_explicit(&pool->freeq.dequeue_pos, memory_order_relaxed);
+            enq = atomic_load_explicit(&pool->freeq.enqueue_pos, memory_order_acquire);
+            if (deq < enq) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &pool->freeq.dequeue_pos, &deq, deq + 1,
+                        memory_order_release, memory_order_relaxed)) {
+                    bounded_cell_t* cell = &pool->freeq.cells[deq & pool->freeq.mask];
+                    block = cell->data;
+                    atomic_store_explicit(&cell->sequence, deq + 1 + pool->freeq.capacity, memory_order_release);
+                    __builtin_prefetch(block, 1, 3);
+                }
+            }
+        }
     }
-    return ok ? block : NULL;
+    
+    /* Fallback: usar bounded_pop si la fast path no tiene datos */
+    if (!block) {
+        bool ok = bounded_pop(&pool->freeq, &block);
+        if (ok) {
+            __builtin_prefetch(block, 1, 3);
+        }
+    }
+    return block;
 }
 
 void mem_pool_free(mem_pool_t* pool, void* block) {
     if (!pool || !block) {
         return;
     }
-    /* Si la cola está llena (doble free), se descarta silenciosamente el bloque
-     * para no corromper la free-list (la capacidad acota el daño). */
-    (void)bounded_push(&pool->freeq, block);
+    
+    /* Fast path: try single-producer lock-free push using atomic CAS.
+     * El productor usa enqueue_pos. Si hay espacio (enqueue_pos - dequeue_pos < capacity),
+     * atomically increment enqueue_pos. */
+    uint64_t enq = atomic_load_explicit(&pool->freeq.enqueue_pos, memory_order_relaxed);
+    uint64_t deq = atomic_load_explicit(&pool->freeq.dequeue_pos, memory_order_acquire);
+    uint64_t used = enq - deq;
+    uint64_t free = pool->freeq.capacity - used;
+    
+    if (free > 0) {
+        /* Atomically increment enqueue_pos */
+        if (atomic_compare_exchange_weak_explicit(
+                &pool->freeq.enqueue_pos, &enq, enq + 1,
+                memory_order_release, memory_order_relaxed)) {
+            /* Escribir bloque en cell[enq & mask] */
+            bounded_cell_t* cell = &pool->freeq.cells[enq & pool->freeq.mask];
+            cell->data = block;
+            /* Publicar la celda con sequence */
+            atomic_store_explicit(&cell->sequence, enq + 1, memory_order_release);
+        } else {
+            /* CAS falló, retry con carga fresca */
+            enq = atomic_load_explicit(&pool->freeq.enqueue_pos, memory_order_relaxed);
+            deq = atomic_load_explicit(&pool->freeq.dequeue_pos, memory_order_acquire);
+            free = pool->freeq.capacity - (enq - deq);
+            if (free > 0) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &pool->freeq.enqueue_pos, &enq, enq + 1,
+                        memory_order_release, memory_order_relaxed)) {
+                    bounded_cell_t* cell = &pool->freeq.cells[enq & pool->freeq.mask];
+                    cell->data = block;
+                    atomic_store_explicit(&cell->sequence, enq + 1, memory_order_release);
+                }
+            }
+        }
+    }
+    
+    /* Fallback: usar bounded_push si la fast path está llena */
+    if ((pool->freeq.enqueue_pos - pool->freeq.dequeue_pos) >= pool->freeq.capacity) {
+        bounded_push(&pool->freeq, block);
+    }
 }
 
 uint32_t mem_pool_available(mem_pool_t* pool) {

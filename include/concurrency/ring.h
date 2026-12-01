@@ -8,6 +8,9 @@
 #include "api/abi.h"
 
 #define RING_CAPACITY 4096
+
+/* Declaración forward de simd_memcpy - definida en simd/simd.h */
+API void simd_memcpy(void* __restrict__ dst, const void* __restrict__ src, size_t size);
 #define RING_MASK (RING_CAPACITY - 1)
 
 /*
@@ -152,6 +155,46 @@ static inline bool ring_is_full(ring_t* ring) {
     const uint32_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
     const uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     return (uint32_t)(head - tail) >= RING_CAPACITY;
+}
+
+/* Copia `count` bytes usando SIMD dispatch (simd_memcpy). Devuelve SUCCESS o
+ * ERROR_FULL si no caben todos los bytes en el búfer. Requiere que el productor
+ * haya reservado el espacio mediante ring_push_data_batch antes. */
+ static inline status_t ring_push_data_batch(ring_t* ring, const void* data, uint32_t count) {
+    if (data == NULL || count == 0u) return SUCCESS;
+    const uint32_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    const uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    const uint32_t used = head - tail;
+    const uint32_t free_slots = (uint32_t)RING_CAPACITY - used;
+    /* Cada evento ocupa al menos 1 byte, pero realísticamente sizeof(event_t) */
+    const uint32_t min_event_size = (uint32_t)sizeof(event_t);
+    const uint32_t k = (count < free_slots * min_event_size) ? count : free_slots * min_event_size;
+
+    if (k > 0u) {
+        /* Usar simd_memcpy para copiar los datos de una sola vez */
+        simd_memcpy(&ring->buffer[head & RING_MASK], data, k);
+        atomic_store_explicit(&ring->head, head + (k / min_event_size), memory_order_release);
+    }
+    return (k == count) ? SUCCESS : ERROR_FULL;
+}
+
+/* Extrae `count` bytes usando SIMD dispatch (simd_memcpy). Copia desde el
+ * buffer del ring al destino. */
+ static inline status_t ring_pop_data_batch(ring_t* ring, void* data, uint32_t count) {
+    if (data == NULL || count == 0u) return SUCCESS;
+    const uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    const uint32_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    const uint32_t avail = head - tail;
+    /* Cada evento ocupa al menos 1 byte, pero realísticamente sizeof(event_t) */
+    const uint32_t min_event_size = (uint32_t)sizeof(event_t);
+    const uint32_t k = (count < avail * min_event_size) ? count : avail * min_event_size;
+
+    if (k > 0u) {
+        /* Usar simd_memcpy para copiar los datos de una sola vez */
+        simd_memcpy(data, &ring->buffer[tail & RING_MASK], k);
+        atomic_store_explicit(&ring->tail, tail + (k / min_event_size), memory_order_release);
+    }
+    return (k == count) ? SUCCESS : ERROR_FULL;
 }
 
 #endif

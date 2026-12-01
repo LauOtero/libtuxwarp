@@ -395,7 +395,44 @@ static uint64_t simd_bench_copy(simd_copy_fn fn) {
     return best;
 }
 
-static void simd_select_zero(void) {
+/* --- Fast path variables: congelados después de simd_init(). --- */
+static simd_zero_fn s_zero_fast_path;   /* escrito una sola vez en simd_init() */
+static simd_copy_fn s_copy_fast_path;   /* escrito una sola vez en simd_init() */
+
+/* Establece los fast paths después de congelar la selección. */
+static void simd_set_fast_path(simd_zero_fn zero_fn, simd_copy_fn copy_fn) {
+    s_zero_fast_path = zero_fn;
+    s_copy_fast_path = copy_fn;
+}
+
+static inline simd_zero_fn simd_zero_fast_path_get(void) {
+    return s_zero_fast_path;
+}
+
+static inline simd_copy_fn simd_copy_fast_path_get(void) {
+    return s_copy_fast_path;
+}
+
+/* --- Cache de fast paths para la ruta crítica (llenado por init). --- */
+simd_zero_fn simd_zero_cached_fn = NULL;
+simd_copy_fn simd_copy_cached_fn = NULL;
+
+static inline void simd_cache_fast_paths(void) {
+    if (__builtin_expect(simd_zero_cached_fn == NULL, 0)) {
+        simd_zero_cached_fn = simd_zero_fast_path_get();
+        simd_copy_cached_fn = simd_copy_fast_path_get();
+        if (__builtin_expect(simd_zero_cached_fn == NULL, 0)) {
+            simd_ensure_init();
+            simd_zero_cached_fn = simd_zero_fast_path_get();
+            simd_copy_cached_fn = simd_copy_fast_path_get();
+        }
+    }
+}
+
+/* --- Sondeo de CPU en tiempo de ejecución --- */
+
+#if SIMD_RT && SIMD_X86
+static simd_zero_fn simd_select_zero_inner(void) {
     const size_t n = sizeof(s_zero_backends)/sizeof(s_zero_backends[0]);
     simd_zero_fn best_fn = simd_zero_portable;
     uint64_t     best_cost = UINT64_MAX;
@@ -405,7 +442,22 @@ static void simd_select_zero(void) {
         if (c < best_cost) { best_cost = c; best_fn = s_zero_backends[i].fn; }
     }
     atomic_store_explicit(&s_zero_fn, best_fn, memory_order_release);
+    return best_fn;
 }
+#endif /* SIMD_RT && SIMD_X86 */
+
+/* --- Selecciona el fast path de cero en tiempo de ejecución --- */
+
+#if SIMD_RT && SIMD_X86
+static const char* simd_select_zero(void) {
+    simd_select_zero_inner();
+    return "x86-dispatched";
+}
+#else
+static const char* simd_select_zero(void) {
+    return "portable";
+}
+#endif /* SIMD_RT && SIMD_X86 */
 
 static const char* simd_select_copy(void) {
     const size_t n = sizeof(s_copy_backends)/sizeof(s_copy_backends[0]);
