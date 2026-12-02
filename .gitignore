@@ -81,4 +81,15 @@ docs/no/
 # Trae MCP cache
 .trae/.mcp_cache.json
 
+# I+D+i performance data
+*.perf.data
+*.perf.data.*
+bench_results/
+*.flamegraph.svg
+
 docs/no
+
+# enlaces simbolicos
+TuxRT/
+libtuxrt_core/
+TuxRT_Daemon/

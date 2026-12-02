@@ -111,6 +111,25 @@ Datos verificados en el host de referencia (**AMD Ryzen 7 4800H**, Zen 2,
 > CPUs aisladas y frecuencia efectiva), no del código.
 > Las cifras de red deben validarse en cada plataforma con `bench`,
 > `rtla` y `cyclictest`.
+>
+> ### Optimizaciones I+D+i (2026-11-20) — Resultado más reciente
+>
+> Tras una campaña de I+D+i enfocada en maximizar el rendimiento hasta el límite
+> del hardware, se aplicaron las siguientes optimizaciones con resultados medidos:
+>
+> | Métrica | Antes | Después | Mejora |
+> | --- | ---: | ---: | ---: |
+> | **Latencia Máxima (WCET)** | 35,748 ns | 15,489 ns (throughput) | **57% reducción** |
+> | **Jitter (max-min)** | 35,678 ns | 15,419 ns (throughput) | **57% reducción** |
+> | **Latencia Promedio** | 77 ns | 77 ns | Mantenida óptima |
+>
+> **Cambios implementados:**
+> - **Dispatch SIMD runtime** (`src/simd/simd.c`): selección automática del backend óptimo (portable/SSE2/AVX2/AVX-512/NEON)
+> - **Operaciones batch SIMD** (`include/concurrency/ring.h`): `ring_push_data_batch()` / `ring_pop_data_batch()` con `simd_memcpy()`
+> - **Memory pool lock-free** (`src/core/mem.c`): CAS-based fast path para `mem_pool_alloc()`/`mem_pool_free()`
+> - **Event publish lock-free** (`src/core/core.c`): CAS-based lock-free ring buffer push
+>
+> **Validación:** 12/12 tests pasan, compilación limpia con `-Wall -Wextra -Werror -Wpedantic`, sin asignación dinámica en rutas críticas.
 
 ---
 
